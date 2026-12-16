@@ -16,6 +16,11 @@
 	aliases {
 		/* TODO: required or not? probably not */
 		mmc = &mmc;
+		/* keep the eMMC at mmcblk0 (rootfs is mmcblk0p36) */
+		mmc0 = &mmc;
+		mmc1 = &mmc_card;
+		serial0 = &serial;
+		serial1 = &serial_1;
 	};
 
 	chosen {
@@ -34,6 +39,21 @@
 			stride = <(396 * 4)>;
 			format = "a8r8g8b8";
 		};
+	};
+
+	/*
+	 * BCM43012 WL_REG_ON. The MMC core powers the SDIO card through
+	 * this pwrseq at boot (non-removable host), bcmdhd/brcmfmac then
+	 * find the already enumerated card. gpg2-0 comes from the vendor
+	 * SoC DT (pinctrl "cfg-wlanen" of dwmmc2). TODO live-dt: confirm.
+	 */
+	wlan_pwrseq: wlan-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		reset-gpios = <&gpg2 0 GPIO_ACTIVE_LOW>;
+		post-power-on-delay-ms = <200>;
+		power-off-delay-us = <10000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wlan_en>;
 	};
 
 	memory@80000000 {
@@ -231,12 +251,16 @@
 	};
 };
 
+/*
+ * gpc0-0..3 are the Bluetooth UART (USI00, vendor "uart1-bus"), so the
+ * bit-banged test buses on the same pins must stay off.
+ */
 &hsi2c_4 {
-	status = "okay";
+	status = "disabled";
 };
 
 &hsi2c_5 {
-	status = "okay";
+	status = "disabled";
 };
 
 &mmc {
@@ -255,12 +279,87 @@
 	status = "okay";
 };
 
+/* SDIO Wi-Fi: Broadcom BCM43012 (vendor dwmmc2 at 0x10510000) */
+&mmc_card {
+	pinctrl-names = "default";
+	pinctrl-0 = <&sd2_clk &sd2_cmd_bus4 &wlan_host_wake>;
+
+	bus-width = <4>;
+	max-frequency = <50000000>;
+	cap-sd-highspeed;
+	non-removable;
+	keep-power-in-suspend;
+	mmc-pwrseq = <&wlan_pwrseq>;
+	/* vendor: ciu-div 3, sdr-timing <3 0 2 0>, ddr-timing <3 0 2 1> */
+	samsung,dw-mshc-ciu-div = <3>;
+	samsung,dw-mshc-sdr-timing = <0 2>;
+	samsung,dw-mshc-ddr-timing = <1 2>;
+
+	status = "okay";
+
+	/*
+	 * Used by brcmfmac (standard binding) and by the bcmdhd port
+	 * (looks up this node for the out-of-band WLAN_HOST_WAKE IRQ).
+	 * gpa1-1 comes from the vendor SoC DT ("cfg-wlanhostwake"),
+	 * bcmdhd uses it active high, level triggered (HW_OOB).
+	 * TODO live-dt: confirm.
+	 */
+	wifi@1 {
+		compatible = "brcm,bcm43012-fmac", "brcm,bcm4329-fmac";
+		reg = <1>;
+		interrupt-parent = <&gpa1>;
+		interrupts = <1 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "host-wake";
+	};
+};
+
 &oscclk {
 	clock-frequency = <26000000>;
 };
 
 &serial {
 	status = "okay";
+};
+
+/* Bluetooth UART: USI00 in UART mode (vendor uart1 at 0x100d0000) */
+&usi00 {
+	status = "okay";
+};
+
+&serial_1 {
+	/*
+	 * Run the baud clock from the 26 MHz oscillator: exact 1 Mbaud
+	 * (UBRDIV 0 + UFRACVAL 10), max ~1.6 Mbaud. For 3 Mbaud pick
+	 * the PERI IP PLL as parent and raise max-speed below.
+	 */
+	assigned-clocks = <&cmu_peri CLK_MOUT_PERI_USI00_USI>,
+			  <&cmu_peri CLK_DOUT_PERI_USI00_USI>;
+	assigned-clock-parents = <&oscclk>, <0>;
+	assigned-clock-rates = <0>, <26000000>;
+
+	status = "okay";
+
+	/*
+	 * Broadcom BT of the BCM43012 combo, mainline hci_bcm (serdev).
+	 * The UART is certain (vendor exynos_tty BLUETOOTH_UART_PORT_LINE 1
+	 * and bcm43xx.c BT_UPORT 1 = uart1 = 0x100d0000), the three GPIOs
+	 * are NOT: they live in the stock dtbo ("samsung,bcm43xx" node,
+	 * gpios = <BT_EN>, <BT_WAKE>, <BT_HOST_WAKE>).
+	 * TODO live-dt: replace the guessed GPIOs below with the values
+	 * printed by bcmdhd-lucky7/tools/from-live-dt.py, then set
+	 * status = "okay". Disabled until then so a wrong guess cannot
+	 * drive some unrelated pin.
+	 */
+	bluetooth {
+		compatible = "brcm,bcm43430a1-bt";
+		shutdown-gpios = <&gpg2 1 GPIO_ACTIVE_HIGH>;		/* TODO live-dt: guess */
+		device-wakeup-gpios = <&gpg1 0 GPIO_ACTIVE_HIGH>;	/* TODO live-dt: guess */
+		interrupt-parent = <&gpa1>;
+		interrupts = <2 IRQ_TYPE_EDGE_RISING>;			/* TODO live-dt: guess */
+		interrupt-names = "host-wakeup";
+		max-speed = <1000000>;
+		status = "disabled";
+	};
 };
 
 &usbdrd {
