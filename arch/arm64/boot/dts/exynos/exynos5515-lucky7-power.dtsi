@@ -39,14 +39,14 @@
 		 * 4, 5, 7 and 9 are taken by other clients in the stock SoC DT;
 		 * other Exynos use 2 for the PMIC.
 		 */
-		samsung,acpm-ipc-channel = <2>;	/* TODO live-dt */
+		samsung,acpm-ipc-channel = <2>;	/* stock s2mpw03mfd@1f */
 		/*
 		 * PMIC interrupts arrive as I3C IBIs on the VGPIO2AP combiner:
 		 * INTREQ__COMB_NONSECURE_SYSREG_VGPIO2AP (46). The alternative
 		 * is INTREQ__AFTER_PENDING_SYSREG_VGPIO2AP (1). The driver also
 		 * polls (module parameter s2mpw03_acpm.poll_ms, default 1 s).
 		 */
-		interrupts = <GIC_SPI 46 IRQ_TYPE_LEVEL_HIGH>;	/* TODO live-dt */
+		interrupts = <GIC_SPI 1 IRQ_TYPE_LEVEL_HIGH>;	/* stock s2mpw03mfd@1f */
 		wakeup-source;
 
 		/*

@@ -353,13 +353,13 @@
 	 */
 	bluetooth {
 		compatible = "brcm,bcm43430a1-bt";
-		shutdown-gpios = <&gpg2 1 GPIO_ACTIVE_HIGH>;		/* TODO live-dt: guess */
-		device-wakeup-gpios = <&gpg1 0 GPIO_ACTIVE_HIGH>;	/* TODO live-dt: guess */
+		shutdown-gpios = <&gpg5 1 GPIO_ACTIVE_HIGH>;		/* live-dt: BT_EN */
+		device-wakeup-gpios = <&gpg2 1 GPIO_ACTIVE_HIGH>;	/* live-dt: BT_WAKE */
 		interrupt-parent = <&gpa1>;
-		interrupts = <2 IRQ_TYPE_EDGE_RISING>;			/* TODO live-dt: guess */
+		interrupts = <2 IRQ_TYPE_EDGE_RISING>;			/* live-dt: BT_HOST_WAKE */
 		interrupt-names = "host-wakeup";
 		max-speed = <1000000>;
-		status = "disabled";
+		status = "okay";
 	};
 };
 
