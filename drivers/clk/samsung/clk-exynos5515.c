@@ -9,6 +9,7 @@
 #include <linux/clk-provider.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 
 #include <dt-bindings/clock/samsung,exynos5515-cmu.h>
 
@@ -2755,6 +2756,169 @@ static const struct samsung_cmu_info cmgp_cmu_info __initconst = {
 	.option_offset		= CMGP_CMU_CMGP_CONTROLLER_OPTION,
 };
 
+/* ---- CMU_G3D ------------------------------------------------------------- */
+
+/*
+ * CMU_G3D:	0x14000000
+ *
+ * The whole block is inside the G3D power domain (pd_g3d), so this CMU is
+ * registered with runtime PM: its registers are saved before the domain
+ * goes down and restored after it comes back up (the user mux resets to
+ * OSCCLK otherwise and the GPU would crawl at 26 MHz).
+ *
+ * The G3D core clock comes straight from CMU_TOP (dout_cmu_g3d_bus); on the
+ * stock firmware its rate is set by ACPM DVFS (ACPM_DVFS_G3D), which mainline
+ * does not drive yet, so the GPU runs at whatever rate the bootloader left.
+ *
+ * Register offsets from the vendor cmucal (s5e5515 cmucal-sfr.c).
+ */
+
+#define PLL_CON0_MUX_CLKCMU_G3D_BUS_USER				0x0600
+#define PLL_CON1_MUX_CLKCMU_G3D_BUS_USER				0x0604
+#define G3D_CMU_G3D_CONTROLLER_OPTION					0x0800
+#define CLK_CON_DIV_DIV_CLK_G3D_BUSP					0x1800
+#define CLK_CON_GAT_CLK_BLK_G3D_UID_G3D_CMU_G3D_IPCLKPORT_PCLK		0x2000
+#define CLK_CON_GAT_CLK_BLK_G3D_UID_G3D_IPCLKPORT_CLK			0x2004
+#define CLK_CON_GAT_GOUT_BLK_G3D_UID_D_TZPC_G3D_IPCLKPORT_PCLK		0x2008
+#define CLK_CON_GAT_GOUT_BLK_G3D_UID_G3D_IPCLKPORT_CLK_COREGROUP	0x200c
+#define CLK_CON_GAT_GOUT_BLK_G3D_UID_G3D_IPCLKPORT_CLK_STACKS		0x2010
+#define CLK_CON_GAT_GOUT_BLK_G3D_UID_GRAY2BIN_G3D_IPCLKPORT_CLK		0x2014
+#define CLK_CON_GAT_GOUT_BLK_G3D_UID_LH_AXI_MI_IP_G3D_IPCLKPORT_I_CLK	0x2018
+#define CLK_CON_GAT_GOUT_BLK_G3D_UID_LH_AXI_SI_D_G3D_IPCLKPORT_I_CLK	0x201c
+#define CLK_CON_GAT_GOUT_BLK_G3D_UID_LH_AXI_SI_IP_G3D_IPCLKPORT_I_CLK	0x2020
+#define CLK_CON_GAT_GOUT_BLK_G3D_UID_PPMU_G3D_IPCLKPORT_ACLK		0x2024
+#define CLK_CON_GAT_GOUT_BLK_G3D_UID_PPMU_G3D_IPCLKPORT_PCLK		0x2028
+#define CLK_CON_GAT_GOUT_BLK_G3D_UID_RSTNSYNC_CLK_G3D_BUSD_IPCLKPORT_CLK	0x202c
+#define CLK_CON_GAT_GOUT_BLK_G3D_UID_RSTNSYNC_CLK_G3D_BUSP_IPCLKPORT_CLK	0x2030
+#define CLK_CON_GAT_GOUT_BLK_G3D_UID_SLH_AXI_MI_P_G3D_IPCLKPORT_I_CLK	0x2034
+#define CLK_CON_GAT_GOUT_BLK_G3D_UID_SYSREG_G3D_IPCLKPORT_PCLK		0x2038
+
+static const unsigned long g3d_clk_regs[] __initconst = {
+	PLL_CON0_MUX_CLKCMU_G3D_BUS_USER,
+	PLL_CON1_MUX_CLKCMU_G3D_BUS_USER,
+	G3D_CMU_G3D_CONTROLLER_OPTION,
+	CLK_CON_DIV_DIV_CLK_G3D_BUSP,
+	CLK_CON_GAT_CLK_BLK_G3D_UID_G3D_CMU_G3D_IPCLKPORT_PCLK,
+	CLK_CON_GAT_CLK_BLK_G3D_UID_G3D_IPCLKPORT_CLK,
+	CLK_CON_GAT_GOUT_BLK_G3D_UID_D_TZPC_G3D_IPCLKPORT_PCLK,
+	CLK_CON_GAT_GOUT_BLK_G3D_UID_G3D_IPCLKPORT_CLK_COREGROUP,
+	CLK_CON_GAT_GOUT_BLK_G3D_UID_G3D_IPCLKPORT_CLK_STACKS,
+	CLK_CON_GAT_GOUT_BLK_G3D_UID_GRAY2BIN_G3D_IPCLKPORT_CLK,
+	CLK_CON_GAT_GOUT_BLK_G3D_UID_LH_AXI_MI_IP_G3D_IPCLKPORT_I_CLK,
+	CLK_CON_GAT_GOUT_BLK_G3D_UID_LH_AXI_SI_D_G3D_IPCLKPORT_I_CLK,
+	CLK_CON_GAT_GOUT_BLK_G3D_UID_LH_AXI_SI_IP_G3D_IPCLKPORT_I_CLK,
+	CLK_CON_GAT_GOUT_BLK_G3D_UID_PPMU_G3D_IPCLKPORT_ACLK,
+	CLK_CON_GAT_GOUT_BLK_G3D_UID_PPMU_G3D_IPCLKPORT_PCLK,
+	CLK_CON_GAT_GOUT_BLK_G3D_UID_RSTNSYNC_CLK_G3D_BUSD_IPCLKPORT_CLK,
+	CLK_CON_GAT_GOUT_BLK_G3D_UID_RSTNSYNC_CLK_G3D_BUSP_IPCLKPORT_CLK,
+	CLK_CON_GAT_GOUT_BLK_G3D_UID_SLH_AXI_MI_P_G3D_IPCLKPORT_I_CLK,
+	CLK_CON_GAT_GOUT_BLK_G3D_UID_SYSREG_G3D_IPCLKPORT_PCLK,
+};
+
+/*
+ * The vendor PMU sequence (flexpmu_cal_local_s5e5515.h, g3d_off) clears
+ * CONTROLLER_OPTION[24] (memory power gating enable) before the domain is
+ * switched off. Do the same when the CMU is runtime suspended, which genpd
+ * always does before it powers the domain down.
+ */
+static const struct samsung_clk_reg_dump g3d_suspend_regs[] = {
+	{ G3D_CMU_G3D_CONTROLLER_OPTION, 0xf0000000 },
+};
+
+/* List of parent clocks for Muxes in CMU_G3D */
+PNAME(mout_g3d_bus_user_p)	= { "oscclk", "dout_cmu_g3d_bus" };
+
+static const struct samsung_mux_clock g3d_mux_clks[] __initconst = {
+	MUX(CLK_MOUT_G3D_BUS_USER, "mout_g3d_bus_user", mout_g3d_bus_user_p,
+	    PLL_CON0_MUX_CLKCMU_G3D_BUS_USER, 4, 1),
+};
+
+static const struct samsung_div_clock g3d_div_clks[] __initconst = {
+	DIV(CLK_DOUT_G3D_BUSP, "dout_g3d_busp", "mout_g3d_bus_user",
+	    CLK_CON_DIV_DIV_CLK_G3D_BUSP, 0, 3),
+};
+
+static const struct samsung_gate_clock g3d_gate_clks[] __initconst = {
+	GATE(CLK_GOUT_G3D_CMU_G3D_PCLK, "gout_g3d_cmu_g3d_pclk",
+	     "dout_g3d_busp",
+	     CLK_CON_GAT_CLK_BLK_G3D_UID_G3D_CMU_G3D_IPCLKPORT_PCLK,
+	     21, CLK_IGNORE_UNUSED, 0),
+	GATE(CLK_GOUT_G3D_CLK, "gout_g3d_clk",
+	     "mout_g3d_bus_user",
+	     CLK_CON_GAT_CLK_BLK_G3D_UID_G3D_IPCLKPORT_CLK,
+	     21, 0, 0),
+	GATE(CLK_GOUT_G3D_D_TZPC_PCLK, "gout_g3d_d_tzpc_pclk",
+	     "dout_g3d_busp",
+	     CLK_CON_GAT_GOUT_BLK_G3D_UID_D_TZPC_G3D_IPCLKPORT_PCLK,
+	     21, 0, 0),
+	GATE(CLK_GOUT_G3D_CLK_COREGROUP, "gout_g3d_clk_coregroup",
+	     "mout_g3d_bus_user",
+	     CLK_CON_GAT_GOUT_BLK_G3D_UID_G3D_IPCLKPORT_CLK_COREGROUP,
+	     21, 0, 0),
+	GATE(CLK_GOUT_G3D_CLK_STACKS, "gout_g3d_clk_stacks",
+	     "mout_g3d_bus_user",
+	     CLK_CON_GAT_GOUT_BLK_G3D_UID_G3D_IPCLKPORT_CLK_STACKS,
+	     21, 0, 0),
+	GATE(CLK_GOUT_G3D_GRAY2BIN_CLK, "gout_g3d_gray2bin_clk",
+	     "mout_g3d_bus_user",
+	     CLK_CON_GAT_GOUT_BLK_G3D_UID_GRAY2BIN_G3D_IPCLKPORT_CLK,
+	     21, 0, 0),
+	GATE(CLK_GOUT_G3D_LH_AXI_MI_IP_CLK, "gout_g3d_lh_axi_mi_ip_clk",
+	     "dout_g3d_busp",
+	     CLK_CON_GAT_GOUT_BLK_G3D_UID_LH_AXI_MI_IP_G3D_IPCLKPORT_I_CLK,
+	     21, 0, 0),
+	GATE(CLK_GOUT_G3D_LH_AXI_SI_D_CLK, "gout_g3d_lh_axi_si_d_clk",
+	     "mout_g3d_bus_user",
+	     CLK_CON_GAT_GOUT_BLK_G3D_UID_LH_AXI_SI_D_G3D_IPCLKPORT_I_CLK,
+	     21, 0, 0),
+	GATE(CLK_GOUT_G3D_LH_AXI_SI_IP_CLK, "gout_g3d_lh_axi_si_ip_clk",
+	     "dout_g3d_busp",
+	     CLK_CON_GAT_GOUT_BLK_G3D_UID_LH_AXI_SI_IP_G3D_IPCLKPORT_I_CLK,
+	     21, 0, 0),
+	GATE(CLK_GOUT_G3D_PPMU_ACLK, "gout_g3d_ppmu_aclk",
+	     "mout_g3d_bus_user",
+	     CLK_CON_GAT_GOUT_BLK_G3D_UID_PPMU_G3D_IPCLKPORT_ACLK,
+	     21, 0, 0),
+	GATE(CLK_GOUT_G3D_PPMU_PCLK, "gout_g3d_ppmu_pclk",
+	     "dout_g3d_busp",
+	     CLK_CON_GAT_GOUT_BLK_G3D_UID_PPMU_G3D_IPCLKPORT_PCLK,
+	     21, 0, 0),
+	GATE(CLK_GOUT_G3D_BUSD_CLK, "gout_g3d_busd_clk",
+	     "mout_g3d_bus_user",
+	     CLK_CON_GAT_GOUT_BLK_G3D_UID_RSTNSYNC_CLK_G3D_BUSD_IPCLKPORT_CLK,
+	     21, 0, 0),
+	GATE(CLK_GOUT_G3D_BUSP_CLK, "gout_g3d_busp_clk",
+	     "dout_g3d_busp",
+	     CLK_CON_GAT_GOUT_BLK_G3D_UID_RSTNSYNC_CLK_G3D_BUSP_IPCLKPORT_CLK,
+	     21, 0, 0),
+	GATE(CLK_GOUT_G3D_SLH_AXI_MI_P_CLK, "gout_g3d_slh_axi_mi_p_clk",
+	     "dout_g3d_busp",
+	     CLK_CON_GAT_GOUT_BLK_G3D_UID_SLH_AXI_MI_P_G3D_IPCLKPORT_I_CLK,
+	     21, 0, 0),
+	GATE(CLK_GOUT_G3D_SYSREG_PCLK, "gout_g3d_sysreg_pclk",
+	     "dout_g3d_busp",
+	     CLK_CON_GAT_GOUT_BLK_G3D_UID_SYSREG_G3D_IPCLKPORT_PCLK,
+	     21, 0, 0),
+};
+
+static const struct samsung_cmu_info g3d_cmu_info __initconst = {
+	.mux_clks		= g3d_mux_clks,
+	.nr_mux_clks		= ARRAY_SIZE(g3d_mux_clks),
+	.div_clks		= g3d_div_clks,
+	.nr_div_clks		= ARRAY_SIZE(g3d_div_clks),
+	.gate_clks		= g3d_gate_clks,
+	.nr_gate_clks		= ARRAY_SIZE(g3d_gate_clks),
+	.nr_clk_ids		= CLK_GOUT_G3D_SYSREG_PCLK + 1,
+	.clk_regs		= g3d_clk_regs,
+	.nr_clk_regs		= ARRAY_SIZE(g3d_clk_regs),
+	.suspend_regs		= g3d_suspend_regs,
+	.nr_suspend_regs	= ARRAY_SIZE(g3d_suspend_regs),
+	.clk_name		= "bus",
+	.auto_clock_gate	= true,
+	.gate_dbg_offset	= EXYNOS5515_GATE_DBG_OFFSET,
+	.option_offset		= G3D_CMU_G3D_CONTROLLER_OPTION,
+};
+
 /* ----- platform_driver ----- */
 
 static int __init exynos5515_cmu_probe(struct platform_device *pdev)
@@ -2762,11 +2926,43 @@ static int __init exynos5515_cmu_probe(struct platform_device *pdev)
 	const struct samsung_cmu_info *info;
 	struct device *dev = &pdev->dev;
 
+	/*
+	 * CMUs that sit inside a power domain need runtime PM so that the
+	 * clock core keeps the domain up while their registers are touched
+	 * and restores them after the domain was down.
+	 */
+	if (of_property_present(dev->of_node, "power-domains"))
+		return exynos_arm64_register_cmu_pm(pdev, true);
+
 	info = of_device_get_match_data(dev);
 	exynos_arm64_register_cmu(dev, dev->of_node, info);
 
 	return 0;
 }
+
+static int exynos5515_cmu_runtime_suspend(struct device *dev)
+{
+	/* Only CMUs registered with exynos_arm64_register_cmu_pm() have data */
+	if (!dev_get_drvdata(dev))
+		return 0;
+
+	return exynos_arm64_cmu_suspend(dev);
+}
+
+static int exynos5515_cmu_runtime_resume(struct device *dev)
+{
+	if (!dev_get_drvdata(dev))
+		return 0;
+
+	return exynos_arm64_cmu_resume(dev);
+}
+
+static const struct dev_pm_ops exynos5515_cmu_pm_ops = {
+	SET_RUNTIME_PM_OPS(exynos5515_cmu_runtime_suspend,
+			   exynos5515_cmu_runtime_resume, NULL)
+	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				      pm_runtime_force_resume)
+};
 
 static const struct of_device_id exynos5515_cmu_of_match[] = {
 	{
@@ -2778,6 +2974,9 @@ static const struct of_device_id exynos5515_cmu_of_match[] = {
 	}, {
 		.compatible = "samsung,exynos5515-cmu-cmgp",
 		.data = &cmgp_cmu_info,
+	}, {
+		.compatible = "samsung,exynos5515-cmu-g3d",
+		.data = &g3d_cmu_info,
 	}, { },
 };
 
@@ -2786,6 +2985,7 @@ static struct platform_driver exynos5515_cmu_driver __refdata = {
 		.name = "exynos5515-cmu",
 		.of_match_table = exynos5515_cmu_of_match,
 		.suppress_bind_attrs = true,
+		.pm = &exynos5515_cmu_pm_ops,
 	},
 	.probe = exynos5515_cmu_probe,
 };
