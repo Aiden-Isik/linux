@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Samsung Galaxy Watch FE (lucky7): touch, touch bezel, haptics and the
+ * CHUB sensor hub.
+ *
+ * Included at the end of exynos5515-lucky7.dts so it can amend nodes made
+ * there. The stock board overlay (dtbo) is not available yet: everything
+ * marked "TODO live-dt" is a guess to check against /sys/firmware/fdt of
+ * the stock Wear OS.
+ */
+
+/*
+ * i2c-gpio drives the lines open drain and treats "1" as released: the
+ * lines must not be flagged active low (the stock dtsi's gpio_scl/gpio_sda
+ * flags are only read by Samsung's bus recovery code, not as polarity).
+ * With active low lines every enabled bit-banged bus would be held low.
+ */
+&hsi2c_0 {
+	scl-gpios = <&gpp0 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpp0 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+};
+
+&hsi2c_1 {
+	scl-gpios = <&gpp1 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpp1 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+};
+
+&hsi2c_2 {
+	scl-gpios = <&gpp2 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpp2 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+};
+
+&hsi2c_3 {
+	scl-gpios = <&gpp3 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpp3 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+};
+
+&hsi2c_4 {
+	scl-gpios = <&gpc0 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpc0 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+};
+
+&hsi2c_5 {
+	scl-gpios = <&gpc0 2 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpc0 3 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+};
