@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Samsung Exynos 5515 SoC: AP2APM mailbox, APM SRAM and the ACPM
+ * firmware interface the PMIC (S2MPW03) is reached through.
+ *
+ * Mailbox and SRAM nodes from Aiden Isik's "Add ACPM support to
+ * exynos5515 dt" (lucky7-next); addresses match Samsung's
+ * s5e5515-acpm.dtsi (acpm_ipc: mailbox 0x12900000, SRAM 0x12d00000,
+ * initdata-base 0x6900).
+ *
+ * Copyright (c) 2026 Aiden Isik <aidenisik+git@member.fsf.org>
+ */
+
+/ {
+	firmware {
+		acpm_ipc: power-management {
+			compatible = "samsung,exynos5515-acpm-ipc";
+			mboxes = <&ap2apm_mailbox>;
+			shmem = <&apm_sram>;
+		};
+	};
+};
+
+&soc {
+	ap2apm_mailbox: mailbox@12900000 {
+		compatible = "samsung,exynos5515-mbox",
+			     "samsung,exynos850-mbox";
+		reg = <0x12900000 0x1000>;
+		clocks = <&cmu_apm CLK_GOUT_APM_MAILBOX_AP_PCLK>;
+		clock-names = "pclk";
+		/* INTREQ__MAILBOX_APM2AP; the driver polls, kept masked */
+		interrupts = <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH>;
+		#mbox-cells = <0>;
+	};
+
+	apm_sram: sram@12d00000 {
+		compatible = "samsung,exynos5515-acpm-sram",
+			     "samsung,exynos850-acpm-sram";
+		reg = <0x12d00000 0x22000>;
+	};
+};
