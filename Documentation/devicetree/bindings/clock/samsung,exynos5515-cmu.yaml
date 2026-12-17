@@ -30,6 +30,7 @@ description: |
 properties:
   compatible:
     enum:
+      - samsung,exynos5515-cmu-dpu
       - samsung,exynos5515-cmu-fsys
       - samsung,exynos5515-cmu-peri
       - samsung,exynos5515-cmu-top
@@ -62,6 +63,31 @@ required:
   - samsung,sysreg
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - samsung,exynos5515-cmu-dpu
+
+    then:
+      properties:
+        clocks:
+          items:
+            - description: External reference clock (26MHz)
+            - description: CMU_DPU AUDIF clock (from CMU_TOP)
+            - description: CMU_DPU AUD BUS clock (from CMU_TOP)
+            - description: CMU_DPU AUD CPU clock (from CMU_TOP)
+            - description: CMU_DPU BUS clock (from CMU_TOP)
+
+        clock-names:
+          items:
+            - const: oscclk
+            - const: audif
+            - const: aud_bus
+            - const: aud_cpu
+            - const: bus
+
   - if:
       properties:
         compatible:
