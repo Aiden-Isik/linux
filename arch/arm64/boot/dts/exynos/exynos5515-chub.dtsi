@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Samsung Exynos 5515 (Exynos W920) CHUB sensor co-processor
+ *
+ * Register, interrupt and bus window (BAAW) values from Samsung's
+ * s5e5515-chub.dtsi; the stock device tree from vendor_boot has the same.
+ */
+
+&soc {
+	contexthub: contexthub@12a30000 {
+		compatible = "samsung,exynos-nanohub";
+		reg = <0x12a30000 0x200>,	/* AP<->CHUB mailbox */
+		      <0x12a20000 0x200>,	/* APM<->CHUB mailbox */
+		      <0x10d00000 0x200000>,	/* CHUB SRAM */
+		      <0x10cd0000 0x100>,	/* dump GPR */
+		      <0x12863300 0x10>,	/* PMU CHUB_CPU_CONFIGURATION */
+		      <0x10c20000 0x20>,	/* BAAW_C_CHUB */
+		      <0x10c30000 0x20>,	/* BAAW_D_CHUB */
+		      <0x10c40000 0x4000>,	/* SYSREG_CHUB */
+		      <0x10110000 0x2000>;	/* GPIO_PERI (dumped only) */
+		reg-names = "mailbox", "mailbox_apm_chub", "sram", "dumpgpr",
+			    "chub_reset", "baaw_c_chub", "baaw_d_chub",
+			    "sysreg_chub", "gpio_peri";
+		/* INTREQ MAILBOX_AP2CHUB, CHUB watchdog */
+		interrupts = <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 87 IRQ_TYPE_LEVEL_HIGH>;
+		samsung,syscon-phandle = <&pmu_system_controller>;
+
+		/* BAAW_C_CHUB lets the CHUB reach the mailbox, RTC and CMGP */
+		baaw,baaw_c_chub = <0x40300 0x40800 0x12900 0x80000003>;
+		/* start, end, remap, enable: chip id, APBIF, SMMU, GPIO_DPU,
+		 * GPIO_PERI, CMU_TOP */
+		baaw,baaw_d_chub = <0x50000 0x50001 0x10000 0x80000003
+				    0x52860 0x52864 0x12860 0x80000003
+				    0x53800 0x538f0 0x13800 0x80000003
+				    0x53a60 0x53a70 0x13a60 0x80000003
+				    0x50110 0x50112 0x10110 0x80000003
+				    0x55410 0x55417 0x15410 0x80000003>;
+		os-type = "one-binary";
+		chub-dfs-gov = "disabled";
+
+		status = "disabled";
+	};
+};
