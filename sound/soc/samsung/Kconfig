@@ -159,4 +159,14 @@ config SND_SOC_SAMSUNG_EXYNOS5515_ABOX
 	  (Exynos W920) SoC. One read DMA and one write DMA are routed to the
 	  UAIF0 I2S interface directly, without the ABOX DSP firmware.
 
+config SND_SOC_SAMSUNG_LUCKY7
+	tristate "SoC audio support for the Samsung Galaxy Watch FE (lucky7)"
+	depends on SND_SOC_SAMSUNG_EXYNOS5515_ABOX
+	depends on EXYNOS_ACPM_PROTOCOL || COMPILE_TEST
+	select SND_SOC_AUD9001X
+	help
+	  Say Y or M for the speaker and microphones of the Samsung Galaxy
+	  Watch FE (SM-R861/SM-R866): ABOX UAIF0 and the AUD9001X codec of
+	  the S2MPW03 PMIC.
+
 endif #SND_SOC_SAMSUNG

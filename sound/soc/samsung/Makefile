@@ -28,6 +28,7 @@ snd-soc-tm2-wm5110-y := tm2_wm5110.o
 snd-soc-aries-wm8994-y := aries_wm8994.o
 snd-soc-midas-wm1811-y := midas_wm1811.o
 snd-soc-exynos5515-abox-y := exynos5515-abox.o
+snd-soc-lucky7-y := lucky7.o
 
 obj-$(CONFIG_SND_SOC_SAMSUNG_SMDK_WM8994) += snd-soc-smdk-wm8994.o
 obj-$(CONFIG_SND_SOC_SNOW) += snd-soc-snow.o
@@ -44,3 +45,4 @@ obj-$(CONFIG_SND_SOC_SAMSUNG_TM2_WM5110) += snd-soc-tm2-wm5110.o
 obj-$(CONFIG_SND_SOC_SAMSUNG_ARIES_WM8994) += snd-soc-aries-wm8994.o
 obj-$(CONFIG_SND_SOC_SAMSUNG_MIDAS_WM1811) += snd-soc-midas-wm1811.o
 obj-$(CONFIG_SND_SOC_SAMSUNG_EXYNOS5515_ABOX) += snd-soc-exynos5515-abox.o
+obj-$(CONFIG_SND_SOC_SAMSUNG_LUCKY7) += snd-soc-lucky7.o
