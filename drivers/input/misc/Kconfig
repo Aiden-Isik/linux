@@ -262,6 +262,13 @@ config INPUT_MAX7360_ROTARY
 	  To compile this driver as a module, choose M here: the module will be
 	  called max7360_rotary.
 
+config INPUT_S2MPW03_PWRKEY
+	tristate "Samsung S2MPW03 power key"
+	depends on MFD_S2MPW03
+	help
+	  Report the power button connected to the Samsung S2MPW03 PMIC
+	  as KEY_POWER.
+
 config INPUT_MAX77650_ONKEY
 	tristate "Maxim MAX77650 ONKEY support"
 	depends on MFD_MAX77650
