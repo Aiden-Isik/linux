@@ -272,3 +272,4 @@
 &watchdog {
 	status = "okay";
 };
+#include "exynos5515-lucky7-audio.dtsi"
