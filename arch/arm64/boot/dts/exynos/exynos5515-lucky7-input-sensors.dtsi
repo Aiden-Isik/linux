@@ -44,3 +44,69 @@
 	scl-gpios = <&gpc0 2 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 	sda-gpios = <&gpc0 3 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 };
+
+/ {
+	aliases {
+		/* stable /dev/i2c-3 and i2c-3 sysfs path for the touch bus */
+		i2c3 = &hsi2c_3;
+	};
+};
+
+&pinctrl_peri {
+	/* weak pull-ups as a fallback to the board's I2C pull-ups */
+	hsi2c3_gpio_bus: hsi2c3-gpio-bus-pins {
+		samsung,pins = "gpp3-0", "gpp3-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+	};
+};
+
+&hsi2c_3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&hsi2c3_gpio_bus>;
+	i2c-gpio,delay-us = <2>;	/* ~200 kHz; stock HSI2C runs at 400 kHz */
+
+	/*
+	 * Vibration motor driver of the IST207W. Samsung's driver
+	 * (ist207w_motor) talks to it with 8 bit registers on its own I2C
+	 * address; bus and address are not known. TODO live-dt: find the
+	 * "ist207w_motor" node in the stock DT (or run i2cdetect -y -r 3) and
+	 * fix reg, then copy motor-type/loop-type/frequency/strength.
+	 */
+	haptics@59 {
+		compatible = "hideep,ist207w-haptics";
+		reg = <0x59>;			/* TODO live-dt: guess */
+		hideep,motor-type = "LRA";	/* TODO live-dt */
+		hideep,loop-type = "open";	/* TODO live-dt */
+		hideep,frequency-dhz = <2050>;	/* 205.0 Hz, TODO live-dt */
+		hideep,strength = <0x56>;	/* Samsung default, TODO live-dt */
+		/* vdd-supply: 3.3 V motor rail from the S2MPW03, TODO PMIC */
+		/* enable-gpios: Samsung's "ist207w_motor,motor_en", TODO live-dt */
+	};
+};
+
+/* Touch: the generic hideep driver does not speak the IST207W protocol */
+&{/soc@0/i2c@100c0000/touchscreen@6c} {
+	compatible = "hideep,ist207w";
+	interrupts = <1 IRQ_TYPE_LEVEL_LOW>;		/* gpa0-1 */
+	/* Samsung's driver drives the line high to run the controller */
+	reset-gpios = <&gpg4 0 GPIO_ACTIVE_LOW>;	/* TODO live-dt */
+	hideep,bezel;
+	/*
+	 * vdd-supply/vid-supply: "tsp_avdd_ldo"/"tsp_io_ldo" of the S2MPW03,
+	 * on from the bootloader (stock sets sec,regulator_boot_on).
+	 * TODO PMIC: add once the regulator driver exists.
+	 */
+};
+
+&contexthub {
+	/* chub_rmem (dump buffer), lpd_rmem (low power display memory) */
+	memory-region = <&{/reserved-memory/misc-rmem-10}>,
+			<&{/reserved-memory/misc-rmem-8}>;
+	/*
+	 * Heart rate sensor power: Samsung's SSP driver enables
+	 * vdd_ldo21-supply (3.3 V) and vdd_ldo23-supply (1.8 V) of the PMIC
+	 * and the "ssp,hrm_5v_onoff" GPIO. TODO PMIC / TODO live-dt.
+	 */
+	status = "okay";
+};
