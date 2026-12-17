@@ -63,7 +63,7 @@ void ssp_scontext_log(const char *func_name, const char *data, int length)
 }
 
 static ssize_t shub_big_read(struct file *file, struct kobject *kobj,
-				  struct bin_attribute *battr, char *buf,
+				  const struct bin_attribute *battr, char *buf,
 				  loff_t off, size_t size)
 {
 	memcpy_fromio(buf, battr->private + off, size);

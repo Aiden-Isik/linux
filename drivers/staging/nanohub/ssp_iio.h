@@ -30,4 +30,6 @@ void report_scontext_notice_data(struct ssp_data *data, char notice);
 void report_scontext_data(struct ssp_data *data, char *data_buf, u32 length);
 void report_scontext_big_data(struct ssp_data *data, char *data_buf, u32 length);
 void report_sensorhub_data(struct ssp_data *data, char *buf);
+int ssp_enable_sensor_type(struct ssp_data *data, int type, bool on,
+			   int64_t delay_ns);
 #endif

@@ -50,7 +50,7 @@
 #ifdef CONFIG_SENSORS_SSP_CHUB
 #include "ssp_platform.h"
 #endif
-#include "../../staging/nanohub/chub_log.h"
+#include "chub_log.h"
 
 /* For communication with sensorhub */
 #include "ssp_protocol.h"

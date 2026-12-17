@@ -9,8 +9,8 @@
  *
  */
 
-#include <soc/samsung/cal-if.h>
-#include <linux/smc.h>
+/* cal-if: see chub_compat.h */
+/* exynos smc: see chub_compat.h */
 #ifdef CONFIG_EXYNOS_PD_EL3
 #include <soc/samsung/exynos-el3_mon.h>
 #endif
@@ -19,6 +19,7 @@
 #endif
 #include <linux/firmware.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/version.h>
 #include <linux/namei.h>
 #include "chub.h"
@@ -36,11 +37,10 @@ enum fw_type {
 #endif
 
 #undef ALIVE_WORK
-#if IS_ENABLED(CONFIG_EXYNOS_IMGLOADER)
+/* Samsung builds this with the "SSP loader" (request_firmware) path */
 #define USE_IMGLOADER	1
 #define USE_SSPLOADER	2
 #define CONTEXTHUB_FW_LOADER		USE_SSPLOADER
-#endif
 
 const char *os_image[SENSOR_VARIATION] = {
 	"os.checked_0.bin",
@@ -55,7 +55,7 @@ const char *os_image[SENSOR_VARIATION] = {
 };
 
 #ifdef CONFIG_SENSORS_SSP
-MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+/* no VFS internals needed */
 #endif
 
 static DEFINE_MUTEX(reset_mutex);
@@ -213,20 +213,12 @@ static int contexthub_download_image(struct contexthub_ipc_info *chub,
 	if (chub->os_type == OS_TYPE_ONEBINARY) {
 		nanohub_dev_info(chub->dev, "%s: download one binary\n", __func__);
 
-#ifdef CONFIG_SENSORS_SSP
-		fw_ret = kern_path(fw_path, LOOKUP_FOLLOW, &path);
-		if(fw_ret) {
-			nanohub_dev_err(chub->dev, "File not exist in %s\n", fw_path);
-			ret = 2;
-		} else {
-			path_put(&path);
-			ret = request_firmware(&entry, chub->os_name, chub->dev);
-		}
-#else
+		/* stock checks for /etc/firmware first, then falls back to the
+		 * image built into the driver; here the file is mandatory */
 		ret = request_firmware(&entry, chub->os_name, chub->dev);
 		if (ret)
-			nanohub_dev_err(chub->dev, "File not exist in %s\n", fw_path);
-#endif
+			nanohub_dev_err(chub->dev, "CHUB firmware %s not found (%d)\n",
+					chub->os_name, ret);
 		chub_addr = chub->sram;
 	} else {
 		if (reg == IPC_REG_BL) {
@@ -249,26 +241,9 @@ static int contexthub_download_image(struct contexthub_ipc_info *chub,
 	firm = ssp_check_hrm_int(chub->ssp_data, chub->dev);
 #endif
 
-	if (ret)
-	{
-
-#ifdef CONFIG_SENSORS_SSP
-		ret = ssp_download_firmware(chub->ssp_data, chub->dev, chub_addr);
-		if (ret == 1) {
-			nanohub_dev_info(chub->dev, "%s: spu firmware\n", __func__);
-			ssp_set_firmware_type(chub->ssp_data, FW_TYPE_SPU);
-		} else if (ret == 2) {
-			nanohub_dev_info(chub->dev, "%s: default binary (0x%x:0x%x)\n", __func__, ipc_get_base(IPC_REG_BL), chub->sram);
-			ssp_set_firmware_type(chub->ssp_data, FW_TYPE_BIN);
-		}
-		return 0;
-#else
-		nanohub_dev_err(chub->dev,
-				"%s, bl(%d) request_firmware failed\n",
-				reg == IPC_REG_BL, __func__);
-		release_firmware(entry);
+	if (ret) {
+		/* no built-in firmware in this port (see ssp_firmware.c) */
 		return ret;
-#endif
 	}
 #ifdef CONFIG_SENSORS_SSP
 	ssp_set_firmware_type(chub->ssp_data, FW_TYPE_PUSH);

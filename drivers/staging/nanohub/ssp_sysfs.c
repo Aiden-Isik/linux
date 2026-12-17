@@ -247,6 +247,44 @@ static ssize_t set_sensors_enable(struct device *dev,
 	return size;
 }
 
+/*
+ * Switch one sensor on or off from inside the kernel (mainline IIO front
+ * end, ssp_iio.c), the way the HAL does through the "enable" attribute.
+ */
+int ssp_enable_sensor_type(struct ssp_data *data, int type, bool on,
+			   int64_t delay_ns)
+{
+	u64 cur, bit = 1ULL << type;
+
+	if (type < 0 || type >= SENSOR_TYPE_SCONTEXT_T)
+		return -EINVAL;
+
+	mutex_lock(&data->sysfs_op_mtx);
+	cur = atomic64_read(&data->aSensorEnable);
+
+	if (on) {
+		if (!(data->uSensorState & bit)) {
+			mutex_unlock(&data->sysfs_op_mtx);
+			return -ENODEV;
+		}
+		data->adDelayBuf[type] = delay_ns;
+		if (!(cur & bit)) {
+			data->aiCheckStatus[type] = ADD_SENSOR_STATE;
+			enable_sensor(data, type, delay_ns);
+			atomic64_set(&data->aSensorEnable, cur | bit);
+		} else {
+			change_sensor_delay(data, type, delay_ns);
+		}
+	} else if (cur & bit) {
+		data->reportedData[type] = false;
+		ssp_remove_sensor(data, type, cur & ~bit);
+		atomic64_set(&data->aSensorEnable, cur & ~bit);
+	}
+
+	mutex_unlock(&data->sysfs_op_mtx);
+	return 0;
+}
+
 static ssize_t set_cal_data(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t size)
 {
@@ -315,7 +353,7 @@ void show_calibration_file(struct ssp_data *data) {
 
 	int cpos[5] = {0,12,25,33,41};
 	int csize[5] = {12,13,8,8,22};
-	char cstr[5][256] = {"GYRO","MAG","LIGHT","PROX","OCTA"};
+	static const char * const cstr[5] = {"GYRO","MAG","LIGHT","PROX","OCTA"};
 
 	file_manager_read(data, "/efs/FactoryApp/gyro_cal_data", (char *)cal_data, sizeof(cal_data), 0);
 

@@ -18,8 +18,9 @@
 #include <linux/uaccess.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/time.h>
-#include <soc/samsung/cal-if.h>
+/* cal-if: see chub_compat.h */
 #include "chub_dbg.h"
 #include "ipc_chub.h"
 #include "chub.h"
@@ -926,7 +927,7 @@ static ssize_t chub_get_gpr_show(struct device *dev,
 
 static ssize_t chub_bin_dump_registers_read(struct file *file,
 					    struct kobject *kobj,
-					    struct bin_attribute *battr,
+					    const struct bin_attribute *battr,
 					    char *buf, loff_t off, size_t size)
 {
 	memcpy(buf, battr->private + off, size);
@@ -934,7 +935,7 @@ static ssize_t chub_bin_dump_registers_read(struct file *file,
 }
 
 static ssize_t chub_bin_sram_read(struct file *file, struct kobject *kobj,
-				  struct bin_attribute *battr, char *buf,
+				  const struct bin_attribute *battr, char *buf,
 				  loff_t off, size_t size)
 {
 	memcpy_fromio(buf, battr->private + off, size);
@@ -942,7 +943,7 @@ static ssize_t chub_bin_sram_read(struct file *file, struct kobject *kobj,
 }
 
 static ssize_t chub_bin_dram_read(struct file *file, struct kobject *kobj,
-				  struct bin_attribute *battr, char *buf,
+				  const struct bin_attribute *battr, char *buf,
 				  loff_t off, size_t size)
 {
 	memcpy(buf, battr->private + off, size);
@@ -950,7 +951,7 @@ static ssize_t chub_bin_dram_read(struct file *file, struct kobject *kobj,
 }
 
 static ssize_t chub_bin_dumped_sram_read(struct file *file, struct kobject *kobj,
-				  struct bin_attribute *battr, char *buf,
+				  const struct bin_attribute *battr, char *buf,
 				  loff_t off, size_t size)
 {
 	memcpy(buf, battr->private + off, size);
@@ -958,7 +959,7 @@ static ssize_t chub_bin_dumped_sram_read(struct file *file, struct kobject *kobj
 }
 
 static ssize_t chub_bin_logbuf_dram_read(struct file *file, struct kobject *kobj,
-				  struct bin_attribute *battr, char *buf,
+				  const struct bin_attribute *battr, char *buf,
 				  loff_t off, size_t size)
 {
 	memcpy(buf, battr->private + off, size);
@@ -966,7 +967,7 @@ static ssize_t chub_bin_logbuf_dram_read(struct file *file, struct kobject *kobj
 }
 
 static ssize_t chub_bin_dfs_read(struct file *file, struct kobject *kobj,
-				  struct bin_attribute *battr, char *buf,
+				  const struct bin_attribute *battr, char *buf,
 				  loff_t off, size_t size)
 {
 	memcpy_fromio(buf, battr->private + off, size);
@@ -1433,11 +1434,20 @@ void *chub_dbg_get_memory(struct device_node *node)
 	else
 		chub_rmem = of_reserved_mem_lookup(np);
 
-	if (!chub_rmem) {
-		pr_err("%s: rmem not available, kmalloc instead", __func__);
-		p_dbg_dump = kmalloc(SZ_2M, GFP_KERNEL);
-	} else
-		p_dbg_dump = phys_to_virt(chub_rmem->base);
+	/*
+	 * The region is "no-map" in the mainline DT (not in the linear map),
+	 * so map it instead of phys_to_virt(). The driver state lives in it
+	 * as on stock (it survives for ramdumps).
+	 */
+	p_dbg_dump = NULL;
+	if (chub_rmem && chub_rmem->size >= get_dbg_dump_size())
+		p_dbg_dump = memremap(chub_rmem->base, chub_rmem->size, MEMREMAP_WB);
+	if (!p_dbg_dump) {
+		pr_err("%s: rmem not available, vmalloc instead", __func__);
+		p_dbg_dump = vzalloc(max_t(size_t, SZ_2M, get_dbg_dump_size()));
+		if (!p_dbg_dump)
+			return NULL;
+	}
 
 	memset(p_dbg_dump, 0, SRAM_ALIGN);
 

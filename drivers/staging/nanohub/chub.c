@@ -21,8 +21,8 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/timekeeping.h>
-#include <linux/of_gpio.h>
-#include <linux/wakeup_reason.h>
+#include <linux/gpio.h>
+/* wakeup_reason: see chub_compat.h */
 #include <linux/suspend.h>
 #include <linux/fcntl.h>
 #include <uapi/linux/sched/types.h>
@@ -39,9 +39,9 @@
 #include <soc/samsung/exynos/exynos-lpd.h>
 #endif
 
-#include <linux/soc/samsung/exynos-pmu.h>
+/* exynos-pmu: unused */
 #include <linux/panic_notifier.h>
-#include <soc/samsung/exynos-pmu-if.h>
+/* exynos-pmu-if: unused */
 
 #include "chub.h"
 #include "ipc_chub.h"
@@ -55,10 +55,20 @@
 
 void contexthub_check_time(void)
 {
-	struct rtc_device *chub_rtc = rtc_class_open(CONFIG_RTC_SYSTOHC_DEVICE);
-	struct rtc_device *ap_rtc = rtc_class_open(CONFIG_RTC_HCTOSYS_DEVICE);
+	/* stock: CONFIG_RTC_SYSTOHC_DEVICE / CONFIG_RTC_HCTOSYS_DEVICE */
+	struct rtc_device *chub_rtc = rtc_class_open("rtc0");
+	struct rtc_device *ap_rtc = rtc_class_open("rtc0");
 	struct rtc_time chub_tm, ap_tm;
 	time64_t chub_t, ap_t;
+
+	if (!chub_rtc || !ap_rtc) {
+		/* no RTC driver yet (S2MPW03) */
+		if (chub_rtc)
+			rtc_class_close(chub_rtc);
+		if (ap_rtc)
+			rtc_class_close(ap_rtc);
+		return;
+	}
 
 	rtc_read_time(ap_rtc, &chub_tm);
 	rtc_read_time(chub_rtc, &ap_tm);
@@ -72,6 +82,8 @@ void contexthub_check_time(void)
 
 	chub_t = rtc_tm_to_time64(&chub_tm);
 	ap_t = rtc_tm_to_time64(&ap_tm);
+	rtc_class_close(chub_rtc);
+	rtc_class_close(ap_rtc);
 }
 
 static irqreturn_t contexthub_irq_handler(int irq, void *data)
@@ -185,7 +197,13 @@ static void __iomem *get_iomem(struct platform_device *pdev,
 		return ERR_PTR(-EINVAL);
 	}
 
-	ret = devm_ioremap_resource(&pdev->dev, res);
+	/*
+	 * No request_mem_region(): gpio_peri and the PMU window overlap
+	 * regions owned by the mainline pinctrl and PMU drivers.
+	 */
+	ret = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	if (!ret)
+		ret = IOMEM_ERR_PTR(-ENOMEM);
 	if (IS_ERR(ret)) {
 		nanohub_dev_err(&pdev->dev, "fails to get %s\n", name);
 		return ERR_PTR(-EINVAL);
@@ -797,6 +815,11 @@ static int contexthub_ipc_probe(struct platform_device *pdev)
 //	chub_dbg_register_dump_to_dss(chub->sram_phys, chub->sram_size);
 	chub_dbg_register_dump_to_dss(chub->sram_phys, SZ_2M + 0x8000);
 
+	/* PMU access for the CHUB power/reset sequences (chub_pmucal.c) */
+	ret = chub_pmucal_init(pdev);
+	if (ret)
+		goto err;
+
 	ret = contexthub_blk_poweron(chub);
 	if (ret) {
 		nanohub_dev_err(&pdev->dev, "%s block poweron failed\n", __func__);
@@ -887,7 +910,7 @@ err:
 	return ret;
 }
 
-static int contexthub_ipc_remove(struct platform_device *pdev)
+static void contexthub_ipc_remove(struct platform_device *pdev)
 {
 	struct contexthub_ipc_info *chub = platform_get_drvdata(pdev);
 
@@ -895,7 +918,6 @@ static int contexthub_ipc_remove(struct platform_device *pdev)
 #ifdef CONFIG_SENSORS_SSP
 	ssp_device_remove(chub->ssp_data);
 #endif
-	return 0;
 }
 
 static int contexthub_alive_noirq(struct contexthub_ipc_info *ipc)
@@ -1061,6 +1083,7 @@ static const struct of_device_id contexthub_ipc_match[] = {
 	{.compatible = "samsung,exynos-nanohub"},
 	{},
 };
+MODULE_DEVICE_TABLE(of, contexthub_ipc_match);
 
 static struct platform_driver samsung_contexthub_ipc_driver = {
 	.probe = contexthub_ipc_probe,

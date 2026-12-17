@@ -719,7 +719,7 @@ void enable_debug_timer(struct ssp_data *data)
 
 void disable_debug_timer(struct ssp_data *data)
 {
-	del_timer_sync(&data->debug_timer);
+	timer_delete_sync(&data->debug_timer);
 	cancel_work_sync(&data->work_debug);
 }
 

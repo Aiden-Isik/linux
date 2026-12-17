@@ -14,7 +14,7 @@
  */
 #include "ssp.h"
 #ifdef CONFIG_OF
-#include <linux/of_gpio.h>
+#include <linux/gpio.h>
 #endif
 
 //#include <linux/sec_debug.h>
@@ -23,7 +23,7 @@
 #include <linux/time.h>
 #endif
 #ifdef CONFIG_RTC_TEE_TIMESTAMP
-#include <linux/smc.h>
+/* exynos smc: see chub_compat.h */
 #endif
 #ifdef CONFIG_SENSORS_SSP_VIB_NOTIFY
 #include "ssp_motor.h"

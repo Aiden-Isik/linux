@@ -18,7 +18,7 @@
 
 #include "../ssp.h"
 #ifdef CONFIG_OF
-#include <linux/of_gpio.h>
+#include <linux/gpio.h>
 #endif
 #include <linux/ctype.h>
 
@@ -201,8 +201,8 @@ static int save_bia_nv_param(struct ssp_data *data)
         return -EIO;
     }
 
-    //iRet = vfs_write(cal_filp, (char *)&data->buf[HRM_BIA_FAC_SENSOR], BIA_CAL_DATA_SIZE * sizeof(u32), &cal_filp->f_pos);
-    iRet = vfs_write(cal_filp, (char *)&data->biacal, BIA_CAL_DATA_SIZE * sizeof(u32), &cal_filp->f_pos);
+    //iRet = kernel_write(cal_filp, (char *)&data->buf[HRM_BIA_FAC_SENSOR], BIA_CAL_DATA_SIZE * sizeof(u32), &cal_filp->f_pos);
+    iRet = kernel_write(cal_filp, (char *)&data->biacal, BIA_CAL_DATA_SIZE * sizeof(u32), &cal_filp->f_pos);
 
     if (iRet != BIA_CAL_DATA_SIZE * sizeof(u32)) {
         pr_err("[SSP]: %s - Can't write hrm osc_reg_value to file\n",

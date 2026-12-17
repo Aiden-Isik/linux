@@ -18,7 +18,7 @@
 
 #include "../ssp.h"
 #ifdef CONFIG_OF
-#include <linux/of_gpio.h>
+#include <linux/gpio.h>
 #endif
 
 /*************************************************************************/
@@ -396,7 +396,7 @@ static ssize_t hrm_eol_data_show(struct device *dev,
         goto exit;
     }
 
-    iRet = vfs_read(cal_filp, (char *)&eol_data, HRM_EOL_DATA_SIZE * sizeof(u32), &cal_filp->f_pos);
+    iRet = kernel_read(cal_filp, (char *)&eol_data, HRM_EOL_DATA_SIZE * sizeof(u32), &cal_filp->f_pos);
 
     if (iRet != HRM_EOL_DATA_SIZE * sizeof(u32))
         iRet = -EIO;
@@ -560,7 +560,7 @@ static ssize_t hrm_xtalk2_data_show(struct device *dev,
         goto exit;
     }
 
-    iRet = vfs_read(cal_filp, (char *)&xtalk2_data, HRM_XTALK2_DATA_SIZE * sizeof(u32), &cal_filp->f_pos);
+    iRet = kernel_read(cal_filp, (char *)&xtalk2_data, HRM_XTALK2_DATA_SIZE * sizeof(u32), &cal_filp->f_pos);
 
     if (iRet != HRM_XTALK2_DATA_SIZE * sizeof(u32))
         iRet = -EIO;

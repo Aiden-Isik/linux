@@ -3,8 +3,8 @@
 #include <linux/rtc.h>
 #include "ssp.h"
 #include "ssp_dump.h"
-#include "../../staging/nanohub/chub.h"
-#include "../../staging/nanohub/chub_dbg.h"
+#include "chub.h"
+#include "chub_dbg.h"
 
 int sensorhub_comms_read(void *ssp_data, u8 *buf, int length, int timeout)
 {

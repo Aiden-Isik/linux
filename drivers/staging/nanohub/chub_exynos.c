@@ -22,7 +22,7 @@
 #include "chub_dbg.h"
 #include "chub_exynos.h"
 
-#include <soc/samsung/cal-if.h>
+/* cal-if: see chub_compat.h */
 
 #if defined(CONFIG_SOC_S5E5515) && IS_ENABLED(CONFIG_EXYNOS_LPD)
 #include <linux/time.h>

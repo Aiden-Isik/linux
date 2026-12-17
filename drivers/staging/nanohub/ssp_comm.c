@@ -701,7 +701,15 @@ static int set_lcd_panel_type_to_ssp(struct ssp_data *data)
 	return iRet;
 }
 
-extern int get_lcd_info(char *arg);
+/*
+ * Samsung's panel driver reports the panel id (bit 16: 0 = SDC, 1 = BOE);
+ * the hub uses it for the light sensor coefficients. No panel driver here:
+ * assume SDC. TODO: take it from the DSI panel driver once there is one.
+ */
+static int get_lcd_info(char *arg)
+{
+	return 0;
+}
 
 int set_lcd_panel_type(struct ssp_data *data)
 {

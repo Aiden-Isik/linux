@@ -374,7 +374,7 @@ int initialize_chub_log_dump_node(struct ssp_data *data)
 	}	
 
 	/* class create - common */
-	data->ssp_mmap_class = class_create(THIS_MODULE, "ssp_mmap_class");
+	data->ssp_mmap_class = class_create("ssp_mmap_class");
 	if (IS_ERR(data->ssp_mmap_class)) {
 		ret = PTR_ERR(data->ssp_mmap_class);
 		goto error_class;

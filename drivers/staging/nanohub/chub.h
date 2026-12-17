@@ -22,7 +22,7 @@
 #include <linux/list.h>
 #include <linux/spinlock.h>
 #include <linux/semaphore.h>
-#include <soc/samsung/exynos/nanohub.h>
+#include "nanohub_platform.h"
 #include <linux/sched/clock.h>
 #include <linux/sched/signal.h>
 #include <linux/delay.h>

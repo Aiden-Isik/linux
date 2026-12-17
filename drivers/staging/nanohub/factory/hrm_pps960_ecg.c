@@ -18,7 +18,7 @@
 
 #include "../ssp.h"
 #ifdef CONFIG_OF
-#include <linux/of_gpio.h>
+#include <linux/gpio.h>
 #endif
 
 /*************************************************************************/
