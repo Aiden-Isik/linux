@@ -911,6 +911,19 @@ config INPUT_DRV260X_HAPTICS
 	  To compile this driver as a module, choose M here: the
 	  module will be called drv260x-haptics.
 
+config INPUT_IST207W_HAPTICS
+	tristate "HiDeep IST207W haptics support"
+	depends on I2C
+	select INPUT_FF_MEMLESS
+	select REGMAP_I2C
+	help
+	  Say Y here to enable support for the vibration motor driver of
+	  the HiDeep IST207W, as used in the Samsung Galaxy Watch FE. It is
+	  exposed as a force feedback (rumble) input device.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called ist207w-haptics.
+
 config INPUT_DRV2665_HAPTICS
 	tristate "TI DRV2665 haptics support"
 	depends on INPUT && I2C
