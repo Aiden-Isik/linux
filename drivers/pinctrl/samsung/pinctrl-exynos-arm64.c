@@ -534,6 +534,12 @@ static const struct samsung_pin_bank_data exynos5515_pin_banks1[] __initconst = 
 	GS101_PIN_BANK_EINTW(1, 0x340, "gpm26", 0x68, 0x68),
 };
 
+/* pin banks of exynos5515 pin-controller 2 (DPU, audio interface pins) */
+static const struct samsung_pin_bank_data exynos5515_pin_banks2[] __initconst = {
+	EXYNOS5515_PIN_BANK_OFF_EINTN(5, 0x000, "gpb0"),
+	EXYNOS5515_PIN_BANK_OFF_EINTN(4, 0x020, "gpb1"),
+};
+
 /* pin banks of exynos5515 pin-controller 3 (FSYS) */
 static const struct samsung_pin_bank_data exynos5515_pin_banks3[] __initconst = {
 	EXYNOS5515_PIN_BANK_OFF_EINTN(4, 0x000, "gpf0"),
@@ -582,7 +588,9 @@ static const struct samsung_pin_ctrl exynos5515_pin_ctrl[] __initconst = {
 		.suspend	= exynos_pinctrl_suspend,
 		.resume		= exynos_pinctrl_resume,
 	}, {
-		/* pin-controller instance 2 DISP data */
+		/* pin-controller instance 2 DPU data */
+		.pin_banks	= exynos5515_pin_banks2,
+		.nr_banks	= ARRAY_SIZE(exynos5515_pin_banks2),
 	}, {
 		/* pin-controller instance 3 FSYS data */
 		.pin_banks	= exynos5515_pin_banks3,

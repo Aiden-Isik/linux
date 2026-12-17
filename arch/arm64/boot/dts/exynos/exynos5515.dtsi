@@ -429,3 +429,4 @@
 
 #include "exynos5515-power.dtsi"
 #include "exynos5515-chub.dtsi"
+#include "exynos5515-audio.dtsi"
