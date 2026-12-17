@@ -148,4 +148,15 @@ config SND_SOC_SAMSUNG_MIDAS_WM1811
 	help
 	  Say Y if you want to add support for SoC audio on the Midas boards.
 
+config SND_SOC_SAMSUNG_EXYNOS5515_ABOX
+	tristate "ABOX audio subsystem of Exynos5515 (without DSP firmware)"
+	depends on SND_SOC_SAMSUNG
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on OF && HAS_DMA
+	select MFD_SYSCON
+	help
+	  Say Y or M to drive the ABOX audio subsystem of the Exynos5515
+	  (Exynos W920) SoC. One read DMA and one write DMA are routed to the
+	  UAIF0 I2S interface directly, without the ABOX DSP firmware.
+
 endif #SND_SOC_SAMSUNG
