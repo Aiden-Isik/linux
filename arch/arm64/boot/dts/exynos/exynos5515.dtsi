@@ -425,6 +425,8 @@
 };
 
 #include "exynos5515-pinctrl.dtsi"
+#include "exynos5515-display.dtsi"
+#include "exynos5515-gpu.dtsi"
 #include "arm/samsung/exynos-syscon-restart.dtsi"
 
 #include "exynos5515-power.dtsi"
