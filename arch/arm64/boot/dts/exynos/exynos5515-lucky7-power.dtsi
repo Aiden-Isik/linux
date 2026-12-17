@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Samsung Galaxy Watch FE (lucky7): PMIC, battery, charger and buttons
+ *
+ * The board wiring is in the stock DTBO, which was not available when
+ * this was written: every value marked "TODO live-dt" is a guess to be
+ * checked against /sys/firmware/fdt of the stock firmware.
+ */
+
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	/*
+	 * Second side button. Probably a GPIO key like on the Watch4
+	 * (Samsung's defconfig has KEYBOARD_GPIO), but pin and polarity
+	 * are unknown: keep disabled, a wrong pin could be an output of
+	 * something else.
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+		status = "disabled";	/* TODO live-dt */
+
+		key-back {
+			label = "Back";
+			linux,code = <KEY_BACK>;
+			gpios = <&gpa0 3 GPIO_ACTIVE_LOW>;	/* TODO live-dt */
+			wakeup-source;
+			debounce-interval = <15>;
+		};
+	};
+};
+
+&acpm_ipc {
+	s2mpw03: pmic {
+		compatible = "samsung,s2mpw03-pmic";
+		/*
+		 * "acpm-ipc-channel" of the stock s2mpw03 node. Channels 0, 1,
+		 * 4, 5, 7 and 9 are taken by other clients in the stock SoC DT;
+		 * other Exynos use 2 for the PMIC.
+		 */
+		samsung,acpm-ipc-channel = <2>;	/* TODO live-dt */
+		/*
+		 * PMIC interrupts arrive as I3C IBIs on the VGPIO2AP combiner:
+		 * INTREQ__COMB_NONSECURE_SYSREG_VGPIO2AP (46). The alternative
+		 * is INTREQ__AFTER_PENDING_SYSREG_VGPIO2AP (1). The driver also
+		 * polls (module parameter s2mpw03_acpm.poll_ms, default 1 s).
+		 */
+		interrupts = <GIC_SPI 46 IRQ_TYPE_LEVEL_HIGH>;	/* TODO live-dt */
+		wakeup-source;
+
+		/*
+		 * Rails are registered read-only: without constraints the
+		 * regulator core never switches or retunes them. Add
+		 * constraints (and rename) once the consumers are known.
+		 */
+		regulators {
+			ldo1 { regulator-name = "s2mpw03-ldo1"; };
+			ldo2 { regulator-name = "s2mpw03-ldo2"; };
+			ldo3 { regulator-name = "s2mpw03-ldo3"; };
+			ldo4 { regulator-name = "s2mpw03-ldo4"; };
+			ldo5 { regulator-name = "s2mpw03-ldo5"; };
+			ldo6 { regulator-name = "s2mpw03-ldo6"; };
+			ldo7 { regulator-name = "s2mpw03-ldo7"; };
+			ldo8 { regulator-name = "s2mpw03-ldo8"; };
+			ldo9 { regulator-name = "s2mpw03-ldo9"; };
+			ldo10 { regulator-name = "s2mpw03-ldo10"; };
+			ldo11 { regulator-name = "s2mpw03-ldo11"; };
+			ldo12 { regulator-name = "s2mpw03-ldo12"; };
+			ldo13 { regulator-name = "s2mpw03-ldo13"; };
+			ldo14 { regulator-name = "s2mpw03-ldo14"; };
+			ldo15 { regulator-name = "s2mpw03-ldo15"; };
+			ldo16 { regulator-name = "s2mpw03-ldo16"; };
+			ldo17 { regulator-name = "s2mpw03-ldo17"; };
+			ldo18 { regulator-name = "s2mpw03-ldo18"; };
+			ldo19 { regulator-name = "s2mpw03-ldo19"; };
+			ldo20 { regulator-name = "s2mpw03-ldo20"; };
+			ldo21 { regulator-name = "s2mpw03-ldo21"; };
+			ldo22 { regulator-name = "s2mpw03-ldo22"; };
+			ldo23 { regulator-name = "s2mpw03-ldo23"; };
+			ldo24 { regulator-name = "s2mpw03-ldo24"; };
+			ldo25 { regulator-name = "s2mpw03-ldo25"; };
+			ldo26 { regulator-name = "s2mpw03-ldo26"; };
+			ldo27 { regulator-name = "s2mpw03-ldo27"; };
+			ldo28 { regulator-name = "s2mpw03-ldo28"; };
+			ldo29 { regulator-name = "s2mpw03-ldo29"; };
+			ldo30 { regulator-name = "s2mpw03-ldo30"; };
+			ldo31 { regulator-name = "s2mpw03-ldo31"; };
+			ldo32 { regulator-name = "s2mpw03-ldo32"; };
+			buck1 { regulator-name = "s2mpw03-buck1"; };
+			buck2 { regulator-name = "s2mpw03-buck2"; };
+			buck3 { regulator-name = "s2mpw03-buck3"; };
+			buck4 { regulator-name = "s2mpw03-buck4"; };
+			bst1 { regulator-name = "s2mpw03-bst1"; };
+			bst2 { regulator-name = "s2mpw03-bst2"; };
+		};
+
+		rtc {
+			compatible = "samsung,s2mpw03-rtc";
+		};
+
+		power-key {
+			compatible = "samsung,s2mpw03-power-key";
+			linux,code = <KEY_POWER>;
+		};
+
+		charger {
+			compatible = "samsung,s2mpw03-charger";
+			/*
+			 * Without these the charger keeps the values the
+			 * bootloader programmed (capped at 250 mA / 4.40 V).
+			 */
+			/* constant-charge-current-max-microamp = <...>; TODO live-dt */
+			/* constant-charge-voltage-max-microvolt = <...>; TODO live-dt */
+		};
+
+		fuelgauge {
+			compatible = "samsung,s2mpw03-fuelgauge";
+			/* SM-R861: 247 mAh (SM-R866 LTE: also 247 mAh) */
+			charge-full-design-microamp-hours = <247000>;
+			/* fuelgauge,capacity_max = <990>; TODO live-dt */
+		};
+	};
+};
+
+/*
+ * IDT P9222 wireless charging receiver. The bus, address and GPIOs are
+ * in the DTBO; this node only shows the binding. Move it to the right
+ * bus and enable it once known (the driver also works with neither GPIO,
+ * by polling the chip, which only answers while on the charging pad).
+ */
+&hsi2c_0 {
+	wireless-charger@61 {
+		compatible = "idt,p9222";
+		reg = <0x61>;				/* TODO live-dt */
+		/* det-gpios = <&gpaX N GPIO_ACTIVE_LOW>;	TODO live-dt */
+		/* interrupts-extended = <&gpaY M IRQ_TYPE_EDGE_FALLING>; TODO live-dt */
+		status = "disabled";			/* TODO live-dt */
+	};
+};

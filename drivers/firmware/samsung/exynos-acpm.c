@@ -40,6 +40,12 @@
 #define ACPM_TX_TIMEOUT_US		500000
 
 #define ACPM_GS101_INITDATA_BASE	0xa000
+/*
+ * Exynos5515 (s5e5515): "initdata-base = <0x6900>" in Samsung's
+ * s5e5515-acpm.dtsi; the framework/channel structures in SRAM have the
+ * same layout as on gs101 (checked against Samsung's fw_header/framework.h).
+ */
+#define ACPM_EXYNOS5515_INITDATA_BASE	0x6900
 
 /**
  * struct acpm_shmem - shared memory configuration information.
@@ -169,6 +175,7 @@ struct acpm_chan {
  * @dev:	pointer to the exynos-acpm device.
  * @handle:	instance of acpm_handle to send to clients.
  * @num_chans:	number of channels available for this controller.
+ * @force_polling: poll channels even if set up for interrupt mode.
  */
 struct acpm_info {
 	struct acpm_shmem __iomem *shmem;
@@ -177,16 +184,23 @@ struct acpm_info {
 	struct device *dev;
 	struct acpm_handle handle;
 	u32 num_chans;
+	bool force_polling;
 };
 
 /**
  * struct acpm_match_data - of_device_id data.
  * @initdata_base:	offset in SRAM where the channels configuration resides.
  * @acpm_clk_dev_name:	base name for the ACPM clocks device that we're registering.
+ *			NULL if the SoC has no ACPM clocks support (yet).
+ * @force_polling:	poll the RX queue even on channels the firmware set up
+ *			for interrupt mode. The response lands in the same
+ *			queue either way; only the APM2AP interrupt differs,
+ *			and that is masked.
  */
 struct acpm_match_data {
 	loff_t initdata_base;
 	const char *acpm_clk_dev_name;
+	bool force_polling;
 };
 
 #define client_to_acpm_chan(c) container_of(c, struct acpm_chan, cl)
@@ -477,7 +491,7 @@ int acpm_do_xfer(struct acpm_handle *handle, const struct acpm_xfer *xfer)
 	    (xfer->rxcnt * sizeof(*xfer->rxd) > achan->mlen))
 		return -EINVAL;
 
-	if (!achan->poll_completion) {
+	if (!achan->poll_completion && !acpm->force_polling) {
 		dev_err(achan->acpm->dev, "Interrupt mode not supported\n");
 		return -EOPNOTSUPP;
 	}
@@ -566,8 +580,17 @@ static void acpm_chan_shmem_get_params(struct acpm_chan *achan,
 	rx->rear = base + readl(&chan_shmem->tx_rear);
 	rx->front = base + readl(&chan_shmem->tx_front);
 
-	dev_vdbg(achan->acpm->dev, "ID = %d poll = %d, mlen = %d, qlen = %d\n",
-		 achan->id, achan->poll_completion, achan->mlen, achan->qlen);
+	/*
+	 * Logged at info level for bring-up of new SoCs (exynos5515). In
+	 * Samsung's struct ipc_channel the reserved words are "field",
+	 * "owner" (plugin id) and "type": the owner tells which firmware
+	 * plugin (e.g. the PMIC one) serves the channel.
+	 */
+	dev_info(achan->acpm->dev,
+		 "ID = %d poll = %d, mlen = %d, qlen = %d, owner = %d, type = %d\n",
+		 achan->id, achan->poll_completion, achan->mlen, achan->qlen,
+		 (int)readl(&chan_shmem->reserved[1]),
+		 readl(&chan_shmem->reserved[2]));
 }
 
 /**
@@ -733,6 +756,7 @@ static int acpm_probe(struct platform_device *pdev)
 
 	acpm->shmem = acpm->sram_base + match_data->initdata_base;
 	acpm->dev = dev;
+	acpm->force_polling = match_data->force_polling;
 
 	ret = acpm_channels_init(acpm);
 	if (ret)
@@ -741,6 +765,9 @@ static int acpm_probe(struct platform_device *pdev)
 	acpm->handle.ops = &exynos_acpm_driver_ops;
 
 	platform_set_drvdata(pdev, acpm);
+
+	if (!match_data->acpm_clk_dev_name)
+		return devm_of_platform_populate(dev);
 
 	acpm_clk_pdev = platform_device_register_data(dev,
 						match_data->acpm_clk_dev_name,
@@ -881,10 +908,26 @@ static const struct acpm_match_data acpm_gs101 = {
 	.acpm_clk_dev_name = "gs101-acpm-clk",
 };
 
+static const struct acpm_match_data acpm_exynos5515 = {
+	.initdata_base = ACPM_EXYNOS5515_INITDATA_BASE,
+	/* DVFS through ACPM is not wired up for exynos5515 yet. */
+	.acpm_clk_dev_name = NULL,
+	/*
+	 * Samsung's driver handles both polling and interrupt channels; which
+	 * channels it set up for interrupts is only known from the live SRAM
+	 * (the probe log prints "poll = N" per channel). Poll all of them.
+	 */
+	.force_polling = true,
+};
+
 static const struct of_device_id acpm_match[] = {
 	{
 		.compatible = "google,gs101-acpm-ipc",
 		.data = &acpm_gs101,
+	},
+	{
+		.compatible = "samsung,exynos5515-acpm-ipc",
+		.data = &acpm_exynos5515,
 	},
 	{},
 };
