@@ -441,6 +441,19 @@ config TOUCHSCREEN_HIDEEP
 	  To compile this driver as a module, choose M here : the
 	  module will be called hideep_ts.
 
+config TOUCHSCREEN_HIDEEP_IST207W
+	tristate "HiDeep IST207W touchscreen and touch bezel"
+	depends on I2C
+	help
+	  Say Y here if you have the HiDeep IST207W touch controller with a
+	  touch bezel, as in the Samsung Galaxy Watch FE. The bezel is
+	  reported as a separate REL_WHEEL input device.
+
+	  If unsure, say N.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called hideep_ist207w.
+
 config TOUCHSCREEN_HIMAX_HX852X
 	tristate "Himax HX852x(ES) touchscreen"
 	depends on I2C

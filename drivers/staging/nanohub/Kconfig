@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0
+config NANOHUB_EXYNOS
+	tristate "Samsung Exynos CHUB sensor hub (nanohub + SSP)"
+	depends on ARM64 && OF && HAS_IOMEM
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on INPUT
+	depends on RTC_CLASS
+	select IIO
+	select MFD_SYSCON
+	select FW_LOADER
+	help
+	  Samsung's driver for the CHUB sensor co-processor of the Exynos
+	  W920 (s5e5515) and the SSP sensor protocol on top of it, as used in
+	  the Samsung Galaxy Watch FE. It loads the CHUB firmware
+	  (os.checked.bin), boots the co-processor and exposes the
+	  accelerometer, gyroscope, magnetometer, light, pressure and heart
+	  rate sensors as IIO devices.
+
+	  This is a port of vendor code to mainline; it lives in staging.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called nanohub.
