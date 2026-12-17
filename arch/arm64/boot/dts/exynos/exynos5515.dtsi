@@ -374,3 +374,4 @@
 
 #include "exynos5515-pinctrl.dtsi"
 #include "arm/samsung/exynos-syscon-restart.dtsi"
+#include "exynos5515-audio.dtsi"
