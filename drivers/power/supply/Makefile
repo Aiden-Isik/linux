@@ -85,6 +85,7 @@ obj-$(CONFIG_CHARGER_LTC4162L)	+= ltc4162-l-charger.o
 obj-$(CONFIG_CHARGER_MAX14577)	+= max14577_charger.o
 obj-$(CONFIG_CHARGER_S2MPW03)	+= s2mpw03_charger.o
 obj-$(CONFIG_FUELGAUGE_S2MPW03)	+= s2mpw03_fuelgauge.o
+obj-$(CONFIG_WIRELESS_P9222)	+= p9222_wireless.o
 obj-$(CONFIG_CHARGER_DETECTOR_MAX14656)	+= max14656_charger_detector.o
 obj-$(CONFIG_CHARGER_MAX77650)	+= max77650-charger.o
 obj-$(CONFIG_CHARGER_MAX77693)	+= max77693_charger.o
