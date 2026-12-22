@@ -116,10 +116,4 @@ static inline int s2mpw03_rsoc(u16 raw)
 	return (s16)raw * 10000 / 4096;
 }
 
-/* RTEMP: signed degrees Celsius */
-static inline int s2mpw03_temp_c(u8 raw)
-{
-	return (s8)raw;
-}
-
 #endif /* __S2MPW03_CONV_H */
