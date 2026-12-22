@@ -13,50 +13,27 @@
  * Copyright (C) 2022 Samsung Electronics, Inc.
  *
  * The gauge keeps its state while the battery is connected; Samsung's
- * bootloader loads the battery model (and restores it when CONFIG2 bit 4
- * says a previous write was interrupted). The vendor kernel never rewrites
- * the model at probe, so neither does this driver, except when DT provides
- * "fuelgauge,battery_data" and the gauge matches none of its age steps.
+ * bootloader loads the battery model. This driver reads, with one exception:
+ * MONOUT_CFG 0x19 [3:0] selects what the monitor register 0x1a shows, and is
+ * set to 5 (battery current) if it is not already. The s2mpw03-acpm module
+ * refuses that by default (see its fg_monout parameter); without it there is
+ * no battery current, everything else works.
  *
- * Register writes at probe (FG block unless noted), all done by the vendor
- * driver at every boot:
- *   INTM    0x03 bit7  = 1     FG_IF_EN, gauge I2C write enable
- *   CONFIG2 0x17 bit6  = 0     \
- *   0x25               = 0x78   |
- *   TOP 0x0d           = 0x40   | "FG clock switching W/A"
- *   (2-3 ms)                    |  (skip with samsung,skip-fg-clock-wa)
- *   0x25               = 0x70   |
- *   TOP 0x0d           = 0x00   |
- *   0x18               = 0x24   |
- *   TOP 0x15           = 0x03  /
- *   only with DT model data that does not match the gauge: CONFIG2 bit4,
- *   0x0b-0x0f, 0x15, 0x19[7:4], 0x28[7:4], 0x2e-0x85, 0xbc-0xd1, CONFIG2
- *   bits 2/3, CONFIG 0x33 (restart), with CHG CTRL1 EN_CHG off meanwhile.
- * At runtime: MONOUT_CFG 0x19 [3:0] = 5 (select current) before each
- * current read, as the vendor does; the clock W/A again (without the last
- * two writes) when VBAT is stuck. Not ported: the trim register (0x26-0x2b)
- * save/restore (writes back the value just read), the fuel alert setup
- * (FG IRQs are not wired up) and the runtime "dumpdone" workarounds (they
- * rewrite trim registers and need the model data).
+ * Not ported, all of it writes to the gauge: the "FG clock switching"
+ * workaround at probe and when VBAT is stuck, the trim register save and
+ * restore, the battery model, the fuel alert.
  *
  * Optional properties of the DT child node "samsung,s2mpw03-fuelgauge"
- * (vendor names, used with the defaults below when absent):
- *   fuelgauge,capacity_max                0.1 %, default 990 (GUESS)
- *   fuelgauge,capacity_max_margin         0.1 %, default 100 (GUESS)
- *   fuelgauge,capacity_min                0.1 %, default 0
- *   fuelgauge,capacity_calculation_type   default 28 = dynamic scale |
- *                                         atomic | skip abnormal (GUESS)
- *   fuelgauge,capacity_full               mAh, default 247 (GUESS)
- *   charge-full-design-microamp-hours     uAh, overrides the above
- *   fuelgauge,voltage_check_count         VBAT stuck polls, default 20
- *   fuelgauge,flag                        bit2 = stuck W/A, default 0x7
- *   fuelgauge,battery_data                u8 array, n * 118 bytes (age steps)
- *   samsung,skip-fg-clock-wa              bool, skip the clock W/A writes
+ * (vendor names; the defaults are the values of the stock lucky7 DTBO):
+ *   fuelgauge,capacity_max                0.1 %, default 1000
+ *   fuelgauge,capacity_max_margin         0.1 %, default 130
+ *   fuelgauge,capacity_min                0.1 %, signed, default -8
+ *   fuelgauge,capacity_calculation_type   default 31
+ *   fuelgauge,capacity_full               mAh, default 240
  */
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
-#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
@@ -70,54 +47,21 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
-#include <linux/slab.h>
 #include <linux/workqueue.h>
 
+#include "s2mpw03_conv.h"
+
 /* FG block registers (vendor s2mpw03_fuelgauge.h) */
-#define S2MPW03F_REG_STATUS		0x00
 #define S2MPW03F_REG_INTM		0x03
 #define S2MPW03F_REG_RVBAT		0x04
 #define S2MPW03F_REG_ROCV		0x06
 #define S2MPW03F_REG_RSOC		0x08
-#define S2MPW03F_REG_RTEMP2		0x0b
-#define S2MPW03F_REG_RBATCAP		0x0c
-#define S2MPW03F_REG_RZADJ2		0x0f
-#define S2MPW03F_REG_IRQ_LVL2		0x15
-#define S2MPW03F_REG_CONFIG		0x16
-#define S2MPW03F_REG_CONFIG2		0x17
-#define S2MPW03F_REG_CLK_WA		0x18	/* undocumented, vendor writes 0x24 */
-#define S2MPW03F_REG_MONOUT_CFG		0x19
+#define S2MPW03F_REG_RTEMP		0x0a
 #define S2MPW03F_REG_CURR		0x1a
-#define S2MPW03F_REG_VTL_SHIFT		0x25
-#define S2MPW03F_REG_WCURR_SHIFT	0x28
-#define S2MPW03F_REG_PARAM1		0x2e
-#define S2MPW03F_REG_PARAM2		0xbc
 
-#define INTM_FG_IF_EN			BIT(7)
-#define CONFIG_DUMP_DONE		GENMASK(1, 0)
-#define CONFIG_RESTART			GENMASK(5, 4)
-#define CONFIG2_CHG_I2C_EN		BIT(2)
-#define CONFIG2_CHG_I2C			BIT(3)
-#define CONFIG2_PARAM_RESTORE		BIT(4)	/* bootloader restores the model */
-#define CONFIG2_CLK			BIT(6)	/* vendor: "0x17[6] = 0" */
-#define MONOUT_SEL			GENMASK(3, 0)
-#define MONOUT_SEL_RCUR			5
-
-/* TOP block registers used by the vendor FG clock workaround */
-#define S2MPW03F_TOP_REG_CLK_SW		0x0d
-#define S2MPW03F_TOP_REG_CLK		0x15
-
-/* CHG block, to pause charging while the gauge restarts (vendor does) */
-#define S2MPW03F_CHG_REG_CTRL1		0x0c
-#define S2MPW03F_CHG_EN_CHG		BIT(7)
-
-/* battery model, layout of the vendor "fuelgauge,battery_data" entries */
-struct s2mpw03_fg_model {
-	u8 table1[5];		/* 0x0b..0x0f */
-	u8 table2[3];		/* 0x15, 0x19[7:4], 0x28[7:4] */
-	u8 param1[88];		/* 0x2e.. */
-	u8 param2[22];		/* 0xbc.. */
-} __packed;
+/* CHG block */
+#define S2MPW03F_CHG_REG_STATUS2	0x09
+#define S2MPW03F_CHG_DET_BAT		BIT(7)
 
 /* sec_battery capacity calculation type bits (sb_type.h) */
 #define CAPACITY_TYPE_SCALE		BIT(1)
@@ -125,29 +69,23 @@ struct s2mpw03_fg_model {
 #define CAPACITY_TYPE_ATOMIC		BIT(3)
 #define CAPACITY_TYPE_SKIP_ABNORMAL	BIT(4)
 
-/* "fuelgauge,flag" */
-#define FG_FLAG_STUCK_WA		BIT(2)
-
 #define MAX_RAW_SOC			10000	/* 0.01 % units */
 #define PROLONG_GOAL_CAPACITY_MAX	990	/* vendor g_capacity_max */
 #define AVG_VAL_CNT			5
 
-/* defaults when DT has nothing (TODO live-dt: values of the stock DTB) */
-#define S2MPW03F_DEF_CAPACITY_MAX	990	/* GUESS */
-#define S2MPW03F_DEF_CAPACITY_MARGIN	100	/* GUESS */
-#define S2MPW03F_DEF_CAPACITY_MIN	0	/* GUESS */
-#define S2MPW03F_DEF_CALC_TYPE		(CAPACITY_TYPE_DYNAMIC_SCALE | \
-					 CAPACITY_TYPE_ATOMIC | \
-					 CAPACITY_TYPE_SKIP_ABNORMAL)	/* GUESS */
-#define S2MPW03F_DEF_DESIGN_UAH		247000	/* GUESS: SM-R861 247 mAh */
-#define S2MPW03F_DEF_V_CHECK		20	/* vendor default */
-#define S2MPW03F_DEF_FLAG		0x7	/* vendor default */
+/* stock lucky7 DTBO, node battery/fuelgauge of the S2MPW03 */
+#define S2MPW03F_DEF_CAPACITY_MAX	1000
+#define S2MPW03F_DEF_CAPACITY_MARGIN	130
+#define S2MPW03F_DEF_CAPACITY_MIN	(-8)
+#define S2MPW03F_DEF_CALC_TYPE		31
+#define S2MPW03F_DEF_DESIGN_UAH		240000
 
 #define S2MPW03F_POLL_MS		30000	/* discharging */
 #define S2MPW03F_POLL_CHG_MS		10000	/* charging / full */
 #define S2MPW03F_FIRST_POLL_MS		2000
 #define S2MPW03F_SOC_MIN_INTERVAL_MS	9000	/* atomic steps at most this often */
 #define S2MPW03F_RAW_MAX_AGE_MS		5000	/* vendor: VBAT updates every ~4 s */
+#define S2MPW03F_MAX_ERRORS		3	/* then the last values are void */
 #define S2MPW03F_CHG_CURRENT_UA		5000	/* fallback "charging" threshold */
 
 #define S2MPW03F_CHARGER_PSY		"s2mpw03-charger"
@@ -160,7 +98,6 @@ struct s2mpw03_fg_avg {
 struct s2mpw03_fuelgauge {
 	struct device *dev;
 	struct regmap *fg;
-	struct regmap *top;
 	struct regmap *chg;
 	struct power_supply *psy;
 	struct delayed_work work;
@@ -173,20 +110,18 @@ struct s2mpw03_fuelgauge {
 	int capacity_min;
 	u32 calc_type;
 	u32 design_uah;
-	u32 v_check;
-	u32 flag;
-	const struct s2mpw03_fg_model *models;
-	int num_models;
 
 	/* measurements */
 	bool raw_valid;
 	unsigned long raw_time;
+	unsigned int errors;	/* failed polls in a row */
 	int vbat_uv;
 	int ocv_uv;
+	int temp_c;		/* of the gauge, not of the cell */
+	bool present;
+	bool curr_valid;
+	bool curr_refused;	/* the core does not let us select the current */
 	int curr_ua;
-	u16 vbat_raw;
-	u16 stuck_prev;
-	u32 stuck_cnt;
 	struct s2mpw03_fg_avg vavg;
 	struct s2mpw03_fg_avg iavg;
 
@@ -207,26 +142,6 @@ struct s2mpw03_fuelgauge {
 	int chg_status;		/* charger STATUS, < 0 if unknown */
 	int status;		/* reported battery status */
 };
-
-static int s2mpw03_fg_write(struct s2mpw03_fuelgauge *fg, unsigned int reg,
-			    unsigned int val)
-{
-	int ret = regmap_write(fg->fg, reg, val);
-
-	if (ret)
-		dev_err_ratelimited(fg->dev, "FG 0x%02x write failed: %d\n", reg, ret);
-	return ret;
-}
-
-static int s2mpw03_fg_update_bits(struct s2mpw03_fuelgauge *fg, unsigned int reg,
-				  unsigned int mask, unsigned int val)
-{
-	int ret = regmap_update_bits(fg->fg, reg, mask, val);
-
-	if (ret)
-		dev_err_ratelimited(fg->dev, "FG 0x%02x update failed: %d\n", reg, ret);
-	return ret;
-}
 
 static int s2mpw03_fg_read(struct s2mpw03_fuelgauge *fg, unsigned int reg,
 			   unsigned int *val)
@@ -262,169 +177,78 @@ static int s2mpw03_fg_read_word(struct s2mpw03_fuelgauge *fg, unsigned int reg,
 	return ret;
 }
 
-static void s2mpw03_fg_top_write(struct s2mpw03_fuelgauge *fg, unsigned int reg,
-				 unsigned int val)
-{
-	int ret = regmap_write(fg->top, reg, val);
-
-	if (ret)
-		dev_err_ratelimited(fg->dev, "TOP 0x%02x write failed: %d\n", reg, ret);
-}
-
-/* vendor "FG Clock Switching W/A" (probe and voltage stuck) */
-static void s2mpw03_fg_clock_wa(struct s2mpw03_fuelgauge *fg, bool boot)
-{
-	if (!fg->top)
-		return;
-
-	/* 0x17[6] = 0 */
-	s2mpw03_fg_update_bits(fg, S2MPW03F_REG_CONFIG2, CONFIG2_CLK, 0);
-	s2mpw03_fg_write(fg, S2MPW03F_REG_VTL_SHIFT, 0x78);
-	s2mpw03_fg_top_write(fg, S2MPW03F_TOP_REG_CLK_SW, 0x40);
-	usleep_range(2000, 3000);
-	s2mpw03_fg_write(fg, S2MPW03F_REG_VTL_SHIFT, 0x70);
-	s2mpw03_fg_top_write(fg, S2MPW03F_TOP_REG_CLK_SW, 0x00);
-
-	if (boot) {
-		s2mpw03_fg_write(fg, S2MPW03F_REG_CLK_WA, 0x24);
-		s2mpw03_fg_top_write(fg, S2MPW03F_TOP_REG_CLK, 0x03);
-	}
-}
-
-/* vendor s2mpw03_restart_gauging() */
-static void s2mpw03_fg_restart(struct s2mpw03_fuelgauge *fg)
-{
-	unsigned int cfg = 0;
-
-	s2mpw03_fg_update_bits(fg, S2MPW03F_REG_CONFIG2,
-			       CONFIG2_CHG_I2C_EN | CONFIG2_CHG_I2C,
-			       CONFIG2_CHG_I2C_EN | CONFIG2_CHG_I2C);
-	s2mpw03_fg_update_bits(fg, S2MPW03F_REG_CONFIG,
-			       CONFIG_DUMP_DONE | CONFIG_RESTART,
-			       CONFIG_DUMP_DONE | CONFIG_RESTART);
-	s2mpw03_fg_read(fg, S2MPW03F_REG_CONFIG, &cfg);
-	dev_info(fg->dev, "gauge restarted, CONFIG 0x%02x\n", cfg);
-	msleep(500);
-	fg->initial_update_of_soc = true;
-}
-
-/* vendor s2mpw03_fg_update_bat_param() write sequence */
-static void s2mpw03_fg_write_model(struct s2mpw03_fuelgauge *fg, int step)
-{
-	const struct s2mpw03_fg_model *m = &fg->models[step];
-	unsigned int ctrl1 = 0;
-	bool chg_paused = false;
-	int i, ret = 0;
-
-	/* vendor: charger off while the model is written and the gauge restarts */
-	if (fg->chg && !regmap_read(fg->chg, S2MPW03F_CHG_REG_CTRL1, &ctrl1) &&
-	    (ctrl1 & S2MPW03F_CHG_EN_CHG))
-		chg_paused = !regmap_update_bits(fg->chg, S2MPW03F_CHG_REG_CTRL1,
-						 S2MPW03F_CHG_EN_CHG, 0);
-
-	/* set 0x17[4]: the bootloader restores the model if we stop half way */
-	ret = s2mpw03_fg_update_bits(fg, S2MPW03F_REG_CONFIG2, CONFIG2_PARAM_RESTORE,
-				     CONFIG2_PARAM_RESTORE);
-	for (i = 0; !ret && i < ARRAY_SIZE(m->table1); i++)
-		ret = s2mpw03_fg_write(fg, S2MPW03F_REG_RTEMP2 + i, m->table1[i]);
-	if (!ret)
-		ret = s2mpw03_fg_write(fg, S2MPW03F_REG_IRQ_LVL2, m->table2[0]);
-	if (!ret)
-		ret = s2mpw03_fg_update_bits(fg, S2MPW03F_REG_MONOUT_CFG, 0xf0,
-					     m->table2[1]);
-	if (!ret)
-		ret = s2mpw03_fg_update_bits(fg, S2MPW03F_REG_WCURR_SHIFT, 0xf0,
-					     m->table2[2]);
-	for (i = 0; !ret && i < ARRAY_SIZE(m->param1); i++)
-		ret = s2mpw03_fg_write(fg, S2MPW03F_REG_PARAM1 + i, m->param1[i]);
-	for (i = 0; !ret && i < ARRAY_SIZE(m->param2); i++)
-		ret = s2mpw03_fg_write(fg, S2MPW03F_REG_PARAM2 + i, m->param2[i]);
-
-	if (ret) {
-		dev_err(fg->dev, "model write failed (%d), left for the bootloader\n", ret);
-	} else {
-		s2mpw03_fg_update_bits(fg, S2MPW03F_REG_CONFIG2, CONFIG2_PARAM_RESTORE, 0);
-		s2mpw03_fg_restart(fg);
-	}
-
-	if (chg_paused)
-		regmap_update_bits(fg->chg, S2MPW03F_CHG_REG_CTRL1,
-				   S2MPW03F_CHG_EN_CHG, S2MPW03F_CHG_EN_CHG);
-}
-
 /*
- * Only with DT model data: vendor s2mpw03_fuelgauge_get_age_step() and the
- * comparison of s2mpw03_fg_update_bat_param(). Rewrite only when the gauge
- * matches no age step at all or a model write was interrupted.
+ * Battery current from the monitor register, if that shows the current.
+ * Selecting it is this driver's only write.
  */
-static void s2mpw03_fg_check_model(struct s2mpw03_fuelgauge *fg)
+static int s2mpw03_fg_read_curr(struct s2mpw03_fuelgauge *fg)
 {
-	const struct s2mpw03_fg_model *m;
-	unsigned int cfg2, rzadj2, lvl2;
-	u8 cap[2], p[3];
-	int i, step = -1;
+	unsigned int cfg;
+	u16 cur;
+	int ret;
 
-	if (s2mpw03_fg_bulk_read(fg, S2MPW03F_REG_RBATCAP, cap, sizeof(cap)) ||
-	    s2mpw03_fg_read(fg, S2MPW03F_REG_CONFIG2, &cfg2))
-		return;
+	fg->curr_valid = false;
+	ret = s2mpw03_fg_read(fg, S2MPW03_FG_REG_MONOUT_CFG, &cfg);
+	if (ret)
+		return ret;
 
-	for (i = 0; i < fg->num_models; i++) {
-		if (fg->models[i].table1[1] == cap[0] &&
-		    fg->models[i].table1[2] == cap[1]) {
-			step = i;
-			break;
+	if (FIELD_GET(S2MPW03_FG_MONOUT_SEL, cfg) != S2MPW03_FG_MONOUT_SEL_RCUR) {
+		if (fg->curr_refused)
+			return 0;
+		/* the upper nibble belongs to the battery model: keep it */
+		ret = regmap_update_bits(fg->fg, S2MPW03_FG_REG_MONOUT_CFG,
+					 S2MPW03_FG_MONOUT_SEL,
+					 S2MPW03_FG_MONOUT_SEL_RCUR);
+		if (ret == -EPERM) {
+			dev_info(fg->dev, "monitor shows input %lu, not the current: no current readings\n",
+				 FIELD_GET(S2MPW03_FG_MONOUT_SEL, cfg));
+			fg->curr_refused = true;
+			return 0;
 		}
+		/* the register still holds the old quantity: next time */
+		return ret;
 	}
 
-	if (step >= 0 && !(cfg2 & CONFIG2_PARAM_RESTORE)) {
-		m = &fg->models[step];
-		if (s2mpw03_fg_bulk_read(fg, S2MPW03F_REG_PARAM1, p, sizeof(p)) ||
-		    s2mpw03_fg_read(fg, S2MPW03F_REG_RZADJ2, &rzadj2) ||
-		    s2mpw03_fg_read(fg, S2MPW03F_REG_IRQ_LVL2, &lvl2))
-			return;
-		if (!memcmp(p, m->param1, sizeof(p)) && rzadj2 == m->table1[4] &&
-		    lvl2 == m->table2[0]) {
-			dev_info(fg->dev, "battery model matches DT age step %d\n", step);
-			return;
-		}
-	}
-
-	if (step < 0)
-		step = 0;
-	dev_warn(fg->dev, "gauge model differs from DT (RBATCAP %02x%02x, CONFIG2 0x%02x): writing age step %d\n",
-		 cap[1], cap[0], cfg2, step);
-	s2mpw03_fg_write_model(fg, step);
+	ret = s2mpw03_fg_read_word(fg, S2MPW03F_REG_CURR, &cur);
+	if (ret)
+		return ret;
+	fg->curr_ua = s2mpw03_curr_ua(cur);
+	fg->curr_valid = true;
+	return 0;
 }
 
-/* VBAT, OCV and current; lock held */
+/* VBAT, OCV, temperature, battery detection and current; lock held */
 static int s2mpw03_fg_read_raw(struct s2mpw03_fuelgauge *fg)
 {
-	u16 vbat, ocv, cur;
+	unsigned int temp, sts2;
+	u16 vbat, ocv;
 	int ret;
 
 	ret = s2mpw03_fg_read_word(fg, S2MPW03F_REG_RVBAT, &vbat);
 	if (!ret)
 		ret = s2mpw03_fg_read_word(fg, S2MPW03F_REG_ROCV, &ocv);
-	if (ret)
-		return ret;
-
-	/* the upper nibble belongs to the battery model: keep it */
-	ret = s2mpw03_fg_update_bits(fg, S2MPW03F_REG_MONOUT_CFG, MONOUT_SEL,
-				     MONOUT_SEL_RCUR);
 	if (!ret)
-		ret = s2mpw03_fg_read_word(fg, S2MPW03F_REG_CURR, &cur);
-	if (ret)
+		ret = s2mpw03_fg_read(fg, S2MPW03F_REG_RTEMP, &temp);
+	if (!ret)
+		ret = regmap_read(fg->chg, S2MPW03F_CHG_REG_STATUS2, &sts2);
+	if (!ret)
+		ret = s2mpw03_fg_read_curr(fg);
+	if (ret) {
+		if (++fg->errors >= S2MPW03F_MAX_ERRORS) {
+			fg->raw_valid = false;
+			fg->curr_valid = false;
+			fg->soc_valid = false;
+			fg->vavg.cnt = 0;
+			fg->iavg.cnt = 0;
+		}
 		return ret;
+	}
 
-	/* mV = raw * 1000 >> 13 */
-	fg->vbat_uv = vbat * 15625 / 128;
-	fg->ocv_uv = ocv * 15625 / 128;
-	/*
-	 * mA = raw * 1000 >> 12, register negative while charging (vendor
-	 * s2mpw03_get_current()); report positive = charging per the ABI.
-	 */
-	fg->curr_ua = -(int)(s16)cur * 15625 / 64;
-	fg->vbat_raw = vbat;
+	fg->errors = 0;
+	fg->vbat_uv = s2mpw03_volt_uv(vbat);
+	fg->ocv_uv = s2mpw03_volt_uv(ocv);
+	fg->temp_c = s2mpw03_temp_c(temp);
+	fg->present = sts2 & S2MPW03F_CHG_DET_BAT;
 	fg->raw_time = jiffies;
 	fg->raw_valid = true;
 
@@ -447,7 +271,7 @@ static int s2mpw03_fg_read_rsoc(struct s2mpw03_fuelgauge *fg, int *rsoc)
 			break;
 	}
 
-	*rsoc = (s16)a * 10000 / 4096;
+	*rsoc = s2mpw03_rsoc(a);
 	return 0;
 }
 
@@ -473,25 +297,6 @@ static int s2mpw03_fg_avg_get(const struct s2mpw03_fg_avg *avg)
 	for (i = 0; i < n; i++)
 		sum += avg->val[i];
 	return n ? div_s64(sum, n) : 0;
-}
-
-/* vendor s2mpw03_check_stuck_wa(), counted per poll */
-static void s2mpw03_fg_check_stuck(struct s2mpw03_fuelgauge *fg)
-{
-	if (!(fg->flag & FG_FLAG_STUCK_WA) || !fg->v_check)
-		return;
-
-	if (fg->vbat_raw == fg->stuck_prev) {
-		if (++fg->stuck_cnt >= fg->v_check) {
-			fg->stuck_cnt = 0;
-			dev_warn(fg->dev, "VBAT stuck at 0x%04x, FG clock switching W/A\n",
-				 fg->vbat_raw);
-			s2mpw03_fg_clock_wa(fg, false);
-		}
-	} else {
-		fg->stuck_cnt = 0;
-	}
-	fg->stuck_prev = fg->vbat_raw;
 }
 
 /* --- capacity, ported from the vendor FG driver (UI_SOC_PROLONGING) --- */
@@ -641,7 +446,9 @@ static int s2mpw03_fg_battery_status(struct s2mpw03_fuelgauge *fg, int chg_statu
 		return POWER_SUPPLY_STATUS_DISCHARGING;
 	default:
 		/* no charger supply: current sign, positive = charging */
-		if (fg->raw_valid && fg->curr_ua > S2MPW03F_CHG_CURRENT_UA)
+		if (!fg->curr_valid)
+			return POWER_SUPPLY_STATUS_UNKNOWN;
+		if (fg->curr_ua > S2MPW03F_CHG_CURRENT_UA)
 			return full ? POWER_SUPPLY_STATUS_FULL : POWER_SUPPLY_STATUS_CHARGING;
 		return POWER_SUPPLY_STATUS_DISCHARGING;
 	}
@@ -675,9 +482,9 @@ static bool s2mpw03_fg_poll(struct s2mpw03_fuelgauge *fg, int chg_status)
 	int rsoc, raw_soc;
 
 	if (!s2mpw03_fg_read_raw(fg)) {
-		s2mpw03_fg_check_stuck(fg);
 		s2mpw03_fg_avg_add(&fg->vavg, fg->vbat_uv);
-		s2mpw03_fg_avg_add(&fg->iavg, fg->curr_ua);
+		if (fg->curr_valid)
+			s2mpw03_fg_avg_add(&fg->iavg, fg->curr_ua);
 	}
 
 	fg->chg_status = chg_status;
@@ -685,7 +492,7 @@ static bool s2mpw03_fg_poll(struct s2mpw03_fuelgauge *fg, int chg_status)
 		fg->is_charging = chg_status == POWER_SUPPLY_STATUS_CHARGING ||
 				  chg_status == POWER_SUPPLY_STATUS_FULL;
 	else
-		fg->is_charging = fg->raw_valid &&
+		fg->is_charging = fg->curr_valid &&
 				  fg->curr_ua > S2MPW03F_CHG_CURRENT_UA;
 
 	if (!s2mpw03_fg_read_rsoc(fg, &rsoc)) {
@@ -728,8 +535,8 @@ static bool s2mpw03_fg_poll(struct s2mpw03_fuelgauge *fg, int chg_status)
 		fg->vbat_uv, fg->ocv_uv, fg->curr_ua, fg->rawsoc, fg->capacity_max,
 		fg->capacity_old, chg_status, fg->status);
 
-	return fg->status != old_status ||
-	       (fg->soc_valid && (!old_valid || fg->capacity_old != old_cap));
+	return fg->status != old_status || fg->soc_valid != old_valid ||
+	       (fg->soc_valid && fg->capacity_old != old_cap);
 }
 
 static void s2mpw03_fg_kick(struct s2mpw03_fuelgauge *fg, unsigned int delay_ms)
@@ -768,7 +575,7 @@ static void s2mpw03_fg_external_power_changed(struct power_supply *psy)
 	s2mpw03_fg_kick(power_supply_get_drvdata(psy), 0);
 }
 
-static enum power_supply_property s2mpw03_fg_props[] = {
+static const enum power_supply_property s2mpw03_fg_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_CAPACITY,
@@ -777,8 +584,8 @@ static enum power_supply_property s2mpw03_fg_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_OCV,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_AVG,
+	POWER_SUPPLY_PROP_TEMP_AMBIENT,
 	POWER_SUPPLY_PROP_TECHNOLOGY,
-	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_SCOPE,
 	POWER_SUPPLY_PROP_MODEL_NAME,
@@ -793,15 +600,8 @@ static int s2mpw03_fg_get_property(struct power_supply *psy,
 	int ret = 0;
 
 	switch (psp) {
-	case POWER_SUPPLY_PROP_PRESENT:
-		/* GUESS: the watch does not run without its battery */
-		val->intval = 1;
-		return 0;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
-		return 0;
-	case POWER_SUPPLY_PROP_HEALTH:
-		val->intval = POWER_SUPPLY_HEALTH_GOOD;
 		return 0;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		val->intval = fg->design_uah;
@@ -833,13 +633,21 @@ static int s2mpw03_fg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+	case POWER_SUPPLY_PROP_TEMP_AMBIENT:
+	case POWER_SUPPLY_PROP_PRESENT:
 		s2mpw03_fg_refresh_raw(fg);
 		if (!fg->raw_valid)
 			ret = -ENODATA;
+		else if (psp == POWER_SUPPLY_PROP_TEMP_AMBIENT)
+			val->intval = fg->temp_c * 10;
+		else if (psp == POWER_SUPPLY_PROP_PRESENT)
+			val->intval = fg->present;
 		else if (psp == POWER_SUPPLY_PROP_VOLTAGE_NOW)
 			val->intval = fg->vbat_uv;
 		else if (psp == POWER_SUPPLY_PROP_VOLTAGE_OCV)
 			val->intval = fg->ocv_uv;
+		else if (!fg->curr_valid)
+			ret = -ENODATA;
 		else
 			val->intval = fg->curr_ua;
 		break;
@@ -877,46 +685,28 @@ static void s2mpw03_fg_parse_dt(struct s2mpw03_fuelgauge *fg)
 {
 	struct device *dev = fg->dev;
 	u32 v;
-	int n;
 
 	fg->pdata_capacity_max = S2MPW03F_DEF_CAPACITY_MAX;
 	fg->capacity_max_margin = S2MPW03F_DEF_CAPACITY_MARGIN;
 	fg->capacity_min = S2MPW03F_DEF_CAPACITY_MIN;
 	fg->calc_type = S2MPW03F_DEF_CALC_TYPE;
 	fg->design_uah = S2MPW03F_DEF_DESIGN_UAH;
-	fg->v_check = S2MPW03F_DEF_V_CHECK;
-	fg->flag = S2MPW03F_DEF_FLAG;
 
 	if (!device_property_read_u32(dev, "fuelgauge,capacity_max", &v) &&
 	    v >= 500 && v <= 1000)
 		fg->pdata_capacity_max = v;
-	if (!device_property_read_u32(dev, "fuelgauge,capacity_min", &v) && v < 500)
-		fg->capacity_min = v;
+	/* a negative number in the stock device tree */
+	if (!device_property_read_u32(dev, "fuelgauge,capacity_min", &v) &&
+	    (s32)v > -100 && (s32)v < 100)
+		fg->capacity_min = (s32)v;
 	if (!device_property_read_u32(dev, "fuelgauge,capacity_max_margin", &v) &&
-	    v < fg->pdata_capacity_max - fg->capacity_min - 10)
+	    v <= 300)
 		fg->capacity_max_margin = v;
 	device_property_read_u32(dev, "fuelgauge,capacity_calculation_type",
 				 &fg->calc_type);
-	if (!device_property_read_u32(dev, "fuelgauge,capacity_full", &v) && v)
+	if (!device_property_read_u32(dev, "fuelgauge,capacity_full", &v) &&
+	    v && v <= 1000)
 		fg->design_uah = v * 1000;
-	if (!device_property_read_u32(dev, "charge-full-design-microamp-hours", &v) && v)
-		fg->design_uah = v;
-	device_property_read_u32(dev, "fuelgauge,voltage_check_count", &fg->v_check);
-	device_property_read_u32(dev, "fuelgauge,flag", &fg->flag);
-
-	n = device_property_count_u8(dev, "fuelgauge,battery_data");
-	if (n > 0 && n % sizeof(struct s2mpw03_fg_model) == 0) {
-		u8 *buf = devm_kmalloc(dev, n, GFP_KERNEL);
-
-		if (buf && !device_property_read_u8_array(dev, "fuelgauge,battery_data",
-							  buf, n)) {
-			fg->models = (const struct s2mpw03_fg_model *)buf;
-			fg->num_models = n / sizeof(struct s2mpw03_fg_model);
-		}
-	} else if (n > 0) {
-		dev_warn(dev, "fuelgauge,battery_data: %d bytes is no multiple of %zu, ignored\n",
-			 n, sizeof(struct s2mpw03_fg_model));
-	}
 }
 
 static void s2mpw03_fg_stop(void *data)
@@ -932,7 +722,7 @@ static int s2mpw03_fg_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct power_supply_config cfg = {};
 	struct s2mpw03_fuelgauge *fg;
-	u8 regs[24];
+	u8 regs[16];
 	int ret, rsoc, raw_soc, chg_status;
 
 	fg = devm_kzalloc(dev, sizeof(*fg), GFP_KERNEL);
@@ -941,10 +731,9 @@ static int s2mpw03_fg_probe(struct platform_device *pdev)
 
 	fg->dev = dev;
 	fg->fg = dev_get_regmap(dev->parent, S2MPW03_REGMAP_FG);
-	if (!fg->fg)
-		return dev_err_probe(dev, -ENODEV, "parent has no fg regmap\n");
-	fg->top = dev_get_regmap(dev->parent, S2MPW03_REGMAP_TOP);
 	fg->chg = dev_get_regmap(dev->parent, S2MPW03_REGMAP_CHG);
+	if (!fg->fg || !fg->chg)
+		return dev_err_probe(dev, -ENODEV, "parent has no regmap\n");
 
 	ret = devm_mutex_init(dev, &fg->lock);
 	if (ret)
@@ -958,24 +747,20 @@ static int s2mpw03_fg_probe(struct platform_device *pdev)
 	fg->chg_status = -ENODATA;
 	fg->status = POWER_SUPPLY_STATUS_UNKNOWN;
 
-	/* fuelgauge i2c write enable (vendor: "will be moved to bootloader") */
-	s2mpw03_fg_update_bits(fg, S2MPW03F_REG_INTM, INTM_FG_IF_EN, INTM_FG_IF_EN);
-
-	if (device_property_read_bool(dev, "samsung,skip-fg-clock-wa"))
-		dev_info(dev, "FG clock W/A skipped by DT\n");
-	else if (!fg->top)
-		dev_warn(dev, "no top regmap, FG clock W/A skipped\n");
-	else
-		s2mpw03_fg_clock_wa(fg, true);
-
-	if (fg->num_models)
-		s2mpw03_fg_check_model(fg);
-
-	/* register dump for the bench: STATUS .. CONFIG2 */
-	if (!s2mpw03_fg_bulk_read(fg, 0x00, regs, 8) &&
-	    !s2mpw03_fg_bulk_read(fg, 0x08, regs + 8, 8) &&
-	    !s2mpw03_fg_bulk_read(fg, 0x10, regs + 16, 8))
-		dev_info(dev, "regs 0x00-0x17: %*ph\n", (int)sizeof(regs), regs);
+	/*
+	 * Log what the bootloader left: INTM .. CONFIG2 and CLK_WA .. CURR.
+	 * INT 0x02 is cleared by reading, so leave it alone.
+	 */
+	ret = s2mpw03_fg_bulk_read(fg, S2MPW03F_REG_INTM, regs, 5);
+	if (ret)
+		return dev_err_probe(dev, ret, "gauge registers unreadable\n");
+	dev_info(dev, "regs 03: %*ph\n", 5, regs);
+	if (!s2mpw03_fg_bulk_read(fg, 0x08, regs, 8) &&
+	    !s2mpw03_fg_bulk_read(fg, 0x10, regs + 8, 8))
+		dev_info(dev, "regs 08: %*ph\n", 16, regs);
+	if (!s2mpw03_fg_bulk_read(fg, 0x18, regs, 4) &&
+	    !s2mpw03_fg_bulk_read(fg, 0x25, regs + 4, 7))
+		dev_info(dev, "regs 18: %*ph, 25: %*ph\n", 4, regs, 7, regs + 4);
 
 	chg_status = s2mpw03_fg_charger_status();
 
@@ -988,10 +773,10 @@ static int s2mpw03_fg_probe(struct platform_device *pdev)
 			s2mpw03_fg_calculate_dynamic_scale(fg, raw_soc, 100, false);
 	}
 	s2mpw03_fg_poll(fg, chg_status);
-	dev_info(dev, "vbat %d uV, ocv %d uV, current %d uA, raw soc %d.%02d %%, capacity %d %% (max %d), design %u uAh, %d DT models\n",
-		 fg->vbat_uv, fg->ocv_uv, fg->curr_ua, fg->rawsoc / 100,
-		 abs(fg->rawsoc % 100), fg->capacity_old, fg->capacity_max,
-		 fg->design_uah, fg->num_models);
+	dev_info(dev, "vbat %d uV, ocv %d uV, current %d uA (%svalid), %d C, raw soc %d.%02d %%, capacity %d %% (max %d), design %u uAh\n",
+		 fg->vbat_uv, fg->ocv_uv, fg->curr_ua, fg->curr_valid ? "" : "not ",
+		 fg->temp_c, fg->rawsoc / 100, abs(fg->rawsoc % 100),
+		 fg->capacity_old, fg->capacity_max, fg->design_uah);
 	mutex_unlock(&fg->lock);
 
 	INIT_DELAYED_WORK(&fg->work, s2mpw03_fg_work);
@@ -1039,13 +824,12 @@ static const struct platform_device_id s2mpw03_fg_id[] = {
 	{ "s2mpw03-fuelgauge" },
 	{ }
 };
-MODULE_DEVICE_TABLE(platform, s2mpw03_fg_id);
 
 static const struct of_device_id s2mpw03_fg_of_match[] = {
 	{ .compatible = "samsung,s2mpw03-fuelgauge" },
 	{ }
 };
-MODULE_DEVICE_TABLE(of, s2mpw03_fg_of_match);
+/* Bring-up: no MODULE_DEVICE_TABLE() on purpose, load by hand only */
 
 static struct platform_driver s2mpw03_fg_driver = {
 	.driver = {
