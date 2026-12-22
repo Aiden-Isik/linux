@@ -130,6 +130,10 @@ enum s2mpw03_pmic_reg {
 	S2MPW03_PMIC_REG_MAX = 0x7b,
 };
 
+/* CHG block, the one register the core has to know (see chg_switch there) */
+#define S2MPW03_CHG_REG_CTRL1		0x0c
+#define S2MPW03_CHG_CTRL1_EN_CHG	BIT(7)
+
 /* S2MPW03_PMIC_REG_STATUS1 */
 #define S2MPW03_STATUS1_PWRON		BIT(0)	/* 1 = power key pressed */
 #define S2MPW03_STATUS1_JIGONB		BIT(1)
