@@ -816,6 +816,15 @@ static int dw_mci_pre_dma_transfer(struct dw_mci *host,
 		return data->sg_len;
 
 	/*
+	 * Exynos5515: after about every fifth SDIO transfer the IDMAC keeps
+	 * the descriptor (OWN stays set), the next transfer then waits 100 ms
+	 * and the received data is incomplete. The cause is not known; PIO works.
+	 */
+	if (host->mmc && host->mmc->card && mmc_card_sdio(host->mmc->card) &&
+	    of_machine_is_compatible("samsung,exynos5515"))
+		return -EINVAL;
+
+	/*
 	 * We don't do DMA on "complex" transfers, i.e. with
 	 * non-word-aligned buffers or lengths. Also, we don't bother
 	 * with all the DMA setup overhead for short transfers.
