@@ -31,14 +31,15 @@
 
 				charger {
 					compatible = "samsung,s2mpw03-charger";
-					/* default_charging_current */
-					constant-charge-current-max-microamp = <130000>;
 					/*
-					 * Stock: 4420 mV, 4310 mV from 1000
-					 * charge cycles on. The number of
-					 * cycles is unknown, so the lowest.
+					 * What the bootloader sets, so that
+					 * nothing has to be lowered. Stock:
+					 * up to 240 mA; 4420 mV, in steps
+					 * down to 4310 mV from 1000 charge
+					 * cycles on.
 					 */
-					constant-charge-voltage-max-microvolt = <4310000>;
+					constant-charge-current-max-microamp = <175000>;
+					constant-charge-voltage-max-microvolt = <4350000>;
 				};
 
 				fuelgauge {
