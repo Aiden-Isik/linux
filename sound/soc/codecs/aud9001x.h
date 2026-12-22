@@ -31,6 +31,9 @@
 
 struct acpm_handle;
 
+/* more than the registers in the list of writable ones */
+#define AUD9001X_MAX_SAVED		96
+
 struct aud9001x_priv {
 	/* Codec */
 	struct snd_soc_component *codec;
@@ -40,6 +43,18 @@ struct aud9001x_priv {
 	struct acpm_handle *acpm;
 	unsigned int acpm_chan_id;
 	u8 speedy_chan;
+	struct mutex io_lock;		/* transfers, errors, saved[] */
+	unsigned int errors;		/* failed transfers in a row */
+	bool dead;			/* gave up on the PMIC */
+	bool restoring;			/* old values are always allowed */
+	/* value of every register before our first write, for the way back */
+	struct aud9001x_saved {
+		u8 slave;
+		u8 reg;
+		u8 mask;
+		u8 val;
+	} saved[AUD9001X_MAX_SAVED];
+	unsigned int nr_saved;
 	/* Codec master clock, provided by ABOX UAIF0 (optional) */
 	struct clk *mclk;
 	/* Workqueue */
