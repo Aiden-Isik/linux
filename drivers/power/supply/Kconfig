@@ -653,6 +653,11 @@ config WIRELESS_P9222
 	  receiver found in Samsung watches. Reports whether the watch
 	  sits on a wireless charger.
 
+	  By default the driver only reads, and the pad stops after about
+	  150 s. The module parameters kick_ms=10000 and rx_id=0x56 switch on
+	  the watchdog kick and the id packet of the stock kernel. Use them
+	  only together with a charger driver that supervises the battery.
+
 config CHARGER_MAX77693
 	tristate "Maxim MAX77693 battery charger driver"
 	depends on MFD_MAX77693

@@ -233,7 +233,42 @@
 };
 
 &hsi2c_1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&hsi2c1_gpio_bus>;
+	i2c-gpio,delay-us = <5>;	/* ~100 kHz; stock HSI2C runs at 400 kHz */
 	status = "okay";
+
+	wireless-charger@61 {
+		compatible = "idt,p9222";
+		reg = <0x61>;
+		interrupts-extended = <&gpa0 7 IRQ_TYPE_EDGE_FALLING>;
+		det-gpios = <&gpa0 3 GPIO_ACTIVE_LOW>;		/* low = field present */
+		enable-gpios = <&gpg5 0 GPIO_ACTIVE_LOW>;	/* high = receiver off */
+		pinctrl-names = "default";
+		pinctrl-0 = <&wpc_irq>, <&wpc_det>;
+	};
+};
+
+&pinctrl_peri {
+	hsi2c1_gpio_bus: hsi2c1-gpio-bus-pins {
+		samsung,pins = "gpp1-0", "gpp1-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+	};
+};
+
+&pinctrl_alive {
+	wpc_det: wpc-det-pins {
+		samsung,pins = "gpa0-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+	};
+
+	wpc_irq: wpc-irq-pins {
+		samsung,pins = "gpa0-7";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+	};
 };
 
 &hsi2c_2 {
