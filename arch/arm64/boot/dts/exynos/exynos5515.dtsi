@@ -425,6 +425,10 @@
 };
 
 #include "exynos5515-pinctrl.dtsi"
+#include "exynos5515-display.dtsi"
+#include "exynos5515-gpu.dtsi"
+#include "exynos5515-chub.dtsi"
+#include "exynos5515-audio.dtsi"
 
 /* exynos-syscon-restart.dtsi has the registers of older SoCs: reading them aborts */
 &pmu_system_controller {

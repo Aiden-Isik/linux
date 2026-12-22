@@ -242,6 +242,19 @@ static const struct panfrost_model gpu_models[] = {
 	/* MediaTek MT8188 Mali-G57 MC3 */
 	GPU_MODEL(g57, 0x9093,
 		GPU_REV(g57, 0, 0)),
+
+	/*
+	 * Mali-G68, found in the Samsung Exynos W920 (Exynos5515). Arm's kbase
+	 * (r44p1) has it as TBAx, product major 5, with the same errata for
+	 * r0p0..r0p2 and r1p0. Mesa's compiler test table names product
+	 * major 4 "G68" instead (kbase: LBEx, a G78 variant with the same
+	 * errata panfrost cares about), so accept both. The arch_rev nibble
+	 * is masked by panfrost_model_cmp().
+	 */
+	GPU_MODEL(g68, 0x9005,
+		GPU_REV(g68, 0, 0), GPU_REV(g68, 1, 0)),
+	GPU_MODEL(g68, 0x9004,
+		GPU_REV(g68, 0, 0), GPU_REV(g68, 1, 0)),
 	{0},
 };
 

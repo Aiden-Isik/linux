@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Samsung Galaxy Watch FE (lucky7): hardware whose drivers are not proven on
+ * the watch yet is off here, so that the system always starts. It is switched
+ * on at run time with a device tree overlay. Remove a line when its driver
+ * works.
+ */
+
+&hsi2c_0 { status = "disabled"; };	/* haptics */
+&hsi2c_1 { status = "disabled"; };
+&hsi2c_2 { status = "disabled"; };
+&hsi2c_3 { status = "disabled"; };	/* touch and bezel */
+&hsi2c_4 { status = "disabled"; };
+&hsi2c_5 { status = "disabled"; };
+
+&dsim { status = "disabled"; };
+&decon { status = "disabled"; };
+
+&pd_g3d { status = "disabled"; };
+&cmu_g3d { status = "disabled"; };
+&gpu { status = "disabled"; };
+
+&contexthub { status = "disabled"; };
+
+&cmu_dpu { status = "disabled"; };
+&pinctrl_dpu { status = "disabled"; };
+&abox { status = "disabled"; };
+&aud9001x { status = "disabled"; };
+&{/sound} { status = "disabled"; };

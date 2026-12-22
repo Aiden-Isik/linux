@@ -726,6 +726,16 @@ config SND_SOC_AW87390
 	  sound quality, which is a new high efficiency, low
 	  noise, constant large volume, 6th Smart K audio amplifier.
 
+config SND_SOC_AUD9001X
+	tristate "Samsung AUD9001X codec (S2MPW03 PMIC)"
+	depends on EXYNOS_ACPM_PROTOCOL || COMPILE_TEST
+	depends on OF
+	help
+	  Enable support for the AUD9001X audio codec block of the Samsung
+	  S2MPW03 PMIC (speaker amplifier and digital microphone inputs),
+	  used with the Exynos5515. Its registers are accessed through the
+	  ACPM firmware interface.
+
 config SND_SOC_AW88399
 	tristate "Soc Audio for awinic aw88399"
 	depends on I2C

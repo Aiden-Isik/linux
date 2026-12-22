@@ -8,6 +8,7 @@
 /dts-v1/;
 #include "exynos5515.dtsi"
 #include "exynos5515-lucky7-pmic.dtsi"
+#include "exynos5515-lucky7-display.dtsi"
 
 / {
 	model = "Samsung Galaxy Watch FE (SM-R861/SM-R866)";
@@ -370,3 +371,7 @@
 &watchdog {
 	status = "okay";
 };
+
+#include "exynos5515-lucky7-input-sensors.dtsi"
+#include "exynos5515-lucky7-audio.dtsi"
+#include "exynos5515-lucky7-bringup.dtsi"
