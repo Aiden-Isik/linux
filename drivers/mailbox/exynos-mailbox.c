@@ -43,6 +43,7 @@
  *			interrupts.
  * @num_chans:		number of channels the mailbox can support (hardware
  *			capability).
+ * @keep_pclk:		never gate the clock again once it has been enabled.
  */
 struct exynos_mbox_driver_data {
 	u32 intgr;
@@ -50,6 +51,7 @@ struct exynos_mbox_driver_data {
 	u32 intmr;
 	u32 intmr_mask;
 	int num_chans;
+	bool keep_pclk;
 };
 
 /**
@@ -70,6 +72,25 @@ static const struct exynos_mbox_driver_data exynos850_mbox_data = {
 	.intmr = EXYNOS850_MBOX_INTMR1,
 	.intmr_mask = EXYNOS850_MBOX_INTMR1_MASK,
 	.num_chans = EXYNOS850_MBOX_CHAN_COUNT,
+};
+
+/*
+ * Same registers as Exynos850 (Samsung's s5e5515 driver is "mailbox master":
+ * doorbell INTGR0 bits 31:16, mask INTMR1).
+ *
+ * The mailbox clock hangs off dout_apm_bus, the clock the APM co-processor
+ * itself and the ALIVE register blocks (PMU, GPIO_ALIVE) run from, and nothing
+ * else in the kernel holds a reference to it. Dropping the last reference, on
+ * a failed probe or on module removal, would gate it (clk_ignore_unused does
+ * not help there) and take the APM down. So it stays on.
+ */
+static const struct exynos_mbox_driver_data exynos5515_mbox_data = {
+	.intgr = EXYNOS850_MBOX_INTGR0,
+	.intgr_shift = 16,
+	.intmr = EXYNOS850_MBOX_INTMR1,
+	.intmr_mask = EXYNOS850_MBOX_INTMR1_MASK,
+	.num_chans = EXYNOS850_MBOX_CHAN_COUNT,
+	.keep_pclk = true,
 };
 
 static const struct exynos_mbox_driver_data exynos_gs101_mbox_data = {
@@ -136,9 +157,16 @@ static const struct of_device_id exynos_mbox_match[] = {
 		.compatible = "samsung,exynos850-mbox",
 		.data = &exynos850_mbox_data
 	},
+	{
+		.compatible = "samsung,exynos5515-mbox",
+		.data = &exynos5515_mbox_data
+	},
 	{},
 };
-MODULE_DEVICE_TABLE(of, exynos_mbox_match);
+/*
+ * Bring-up: no MODULE_DEVICE_TABLE() on purpose, so that udev/mdev cannot
+ * load the module by itself at boot. Restore it once the PMIC is trusted.
+ */
 
 static int exynos_mbox_probe(struct platform_device *pdev)
 {
@@ -169,7 +197,18 @@ static int exynos_mbox_probe(struct platform_device *pdev)
 	if (IS_ERR(exynos_mbox->regs))
 		return PTR_ERR(exynos_mbox->regs);
 
-	pclk = devm_clk_get_enabled(dev, "pclk");
+	if (data->keep_pclk) {
+		pclk = devm_clk_get(dev, "pclk");
+		if (!IS_ERR(pclk)) {
+			int ret = clk_prepare_enable(pclk);
+
+			/* no matching disable, see exynos5515_mbox_data */
+			if (ret)
+				pclk = ERR_PTR(ret);
+		}
+	} else {
+		pclk = devm_clk_get_enabled(dev, "pclk");
+	}
 	if (IS_ERR(pclk))
 		return dev_err_probe(dev, PTR_ERR(pclk),
 				     "Failed to enable clock.\n");
