@@ -83,6 +83,17 @@ config ARM_BRCMSTB_AVS_CPUFREQ
 
 	  Say Y, if you have a Broadcom SoC with AVS support for DFS or DVFS.
 
+config ARM_EXYNOS5515_CPUFREQ
+	tristate "Samsung Exynos5515 (Exynos W920)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on EXYNOS_ACPM_PROTOCOL
+	help
+	  This adds the CPUFreq driver for the Exynos5515, written for the
+	  Samsung Galaxy Watch FE. The ACPM firmware sets clock and voltage
+	  from its own table. The memory clock follows the CPU clock.
+
+	  The module is not loaded by itself. If in doubt, say N.
+
 config ARM_HIGHBANK_CPUFREQ
 	tristate "Calxeda Highbank-based"
 	depends on ARCH_HIGHBANK || COMPILE_TEST
