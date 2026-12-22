@@ -24,7 +24,7 @@
  *   - when a status register, the battery voltage or the battery temperature
  *     cannot be read or makes no sense, or no battery is detected,
  *   - below 15 degrees Celsius, or above temp_pause (default 43.5) until it
- *     is down to temp_resume (default 41.5),
+ *     is down to temp_resume (default 42.5),
  *   - after 10 minutes, if there is no temperature sensor, its driver is not
  *     loaded or its value has never changed: latched until the charger input
  *     goes away,
@@ -93,7 +93,7 @@ MODULE_PARM_DESC(enable, "With manage=1, also enable charging if the bootloader 
 #define S2MPW03C_RESUME_MIN		200
 #define S2MPW03C_PAUSE_DIFF_MIN		10
 #define S2MPW03C_PAUSE_DEFAULT		435
-#define S2MPW03C_RESUME_DEFAULT		415
+#define S2MPW03C_RESUME_DEFAULT		425
 
 static int temp_pause = S2MPW03C_PAUSE_DEFAULT;
 static int temp_resume = S2MPW03C_RESUME_DEFAULT;
@@ -134,7 +134,7 @@ __MODULE_PARM_TYPE(temp_pause, "int");
 MODULE_PARM_DESC(temp_pause, "With manage=1, stop charging above this battery temperature in 0.1 C (default: 435, at most 440)");
 module_param_cb(temp_resume, &s2mpw03c_temp_limit_ops, &temp_resume, 0644);
 __MODULE_PARM_TYPE(temp_resume, "int");
-MODULE_PARM_DESC(temp_resume, "... and go on at this one (default: 415, 200 up to 10 below temp_pause)");
+MODULE_PARM_DESC(temp_resume, "... and go on at this one (default: 425, 200 up to 10 below temp_pause)");
 
 /* CHG block registers */
 #define S2MPW03C_REG_STATUS1		0x08
@@ -193,7 +193,12 @@ MODULE_PARM_DESC(temp_resume, "... and go on at this one (default: 415, 200 up t
 #define S2MPW03C_VBAT_MIN_UV		2500000
 #define S2MPW03C_VBAT_MAX_UV		4450000
 
-#define S2MPW03C_CHG_TIME_S		12600	/* stock expired_time */
+/*
+ * Time spent charging, without the pauses. Stock: 12600 s at 169 mA, longer in
+ * proportion if the charger gets less. Here the running system takes most of
+ * the current, about 55 mA reach the battery.
+ */
+#define S2MPW03C_CHG_TIME_S		21600
 #define S2MPW03C_RECHG_TIME_S		7500	/* stock recharging time */
 #define S2MPW03C_NO_TEMP_TIME_S		600	/* without a working sensor */
 #define S2MPW03C_TOPOFF_TIME_S		480	/* stock second full stage */
