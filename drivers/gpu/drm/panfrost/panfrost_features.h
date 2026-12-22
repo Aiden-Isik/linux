@@ -121,7 +121,7 @@ enum panfrost_hw_feature {
 	BIT_ULL(HW_FEATURE_IDVS_GROUP_SIZE) | \
 	BIT_ULL(HW_FEATURE_CLEAN_ONLY_SAFE))
 
-/* kbase base_hw_features_tBAx: as tNAx plus L2_CONFIG (unused here) */
+/* kbase base_hw_features_tBEx (also used for lBEx): tNAx plus L2_CONFIG */
 #define hw_features_g68 hw_features_g57
 
 static inline bool panfrost_has_hw_feature(struct panfrost_device *pfdev,

@@ -591,7 +591,7 @@ void initialize_pps960_bia_factorytest(struct ssp_data *data)
 {
     struct device *ret;     //int ret;
 
-    ret = sensors_register(data->bia_device, data, bia_attrs,
+    ret = data->bia_device = sensors_register(data->bia_device, data, bia_attrs,
         "bia_sensor");
 
     pr_err("[SSP_BIA] %s [0x%x] \n", __func__, ret);

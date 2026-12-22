@@ -499,6 +499,7 @@ int contexthub_ipc_write(struct contexthub_ipc_info *chub, uint8_t *tx, int leng
 int contexthub_download_cm55_image(struct contexthub_ipc_info *chub);
 void contexthub_handle_debug(struct contexthub_ipc_info *chub, enum chub_err_type err);
 int contexthub_bootup_init(struct contexthub_ipc_info *chub);
+void contexthub_bootup_exit(struct contexthub_ipc_info *chub);
 int contexthub_poweron(struct contexthub_ipc_info *chub);
 int contexthub_shutdown(struct contexthub_ipc_info *chub);
 int contexthub_reset(struct contexthub_ipc_info *chub, bool force_load, enum chub_err_type err);

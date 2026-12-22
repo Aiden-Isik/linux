@@ -97,6 +97,8 @@ exit:
 
 	} else if (msg_options == HUB2AP_WRITE) {
 		buffer = kzalloc(msg_length, GFP_KERNEL);
+		if (!buffer)
+			return;
 		memcpy(buffer, &packet[SSP_MSG_CP2AP_HEADER_SIZE], msg_length);
 
 		data->timestamp = get_current_timestamp();
@@ -136,7 +138,7 @@ static int do_transfer(struct ssp_data *data, struct ssp_msg *msg, int timeout)
 
 	is_ssp_shutdown = !is_sensorhub_working(data);
 	if (is_ssp_shutdown || (msg->length > (SSP_CMD_SIZE - SSP_MSG_HEADER_SIZE))) {
-		pr_err("[SSP] %s ssp shutdown = %d, (msg->length=%d) do not parse", is_ssp_shutdown, msg->length, __func__);
+		pr_err("[SSP] %s ssp shutdown = %d, (msg->length=%d) do not parse", __func__, is_ssp_shutdown, msg->length);
 		mutex_unlock(&data->comm_mutex);
 		return -EIO;
 	}

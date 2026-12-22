@@ -36,7 +36,8 @@
 #define dsim_warn(fmt, ...)	pr_warn("dsim: " fmt, ##__VA_ARGS__)
 #define dsim_info(fmt, ...)	pr_info("dsim: " fmt, ##__VA_ARGS__)
 #define dsim_dbg(fmt, ...)	pr_debug("dsim: " fmt, ##__VA_ARGS__)
-#define dpp_err(fmt, ...)	pr_err("dpp: " fmt, ##__VA_ARGS__)
+/* polled after every frame, so a lasting error would repeat at 60 Hz */
+#define dpp_err(fmt, ...)	pr_err_ratelimited("dpp: " fmt, ##__VA_ARGS__)
 #define dpp_warn(fmt, ...)	pr_warn("dpp: " fmt, ##__VA_ARGS__)
 #define dpp_info(fmt, ...)	pr_info("dpp: " fmt, ##__VA_ARGS__)
 #define dpp_dbg(fmt, ...)	pr_debug("dpp: " fmt, ##__VA_ARGS__)

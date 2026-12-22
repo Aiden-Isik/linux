@@ -34,10 +34,19 @@ static inline unsigned long exynos_smc(unsigned long cmd, unsigned long arg0,
 
 /* soc/samsung/cal-if.h: CHUB power sequences, see chub_pmucal.c */
 int chub_pmucal_init(struct platform_device *pdev);
+void chub_pmucal_report(void);
+bool chub_pmucal_cpu_running(void);
+bool chub_pmucal_block_configured(void);
+bool chub_pmucal_cm55_running(void);
+int chub_pmucal_sram_on(void);
 int cal_chub_on(void);
 int cal_chub_reset_assert(void);
 int cal_chub_reset_release_config(void);
 int cal_chub_reset_release(void);
+
+/* chub_bootup.c: module parameters auto_reset and stage */
+bool contexthub_auto_reset(void);
+bool contexthub_sensors_wanted(void);
 
 /* debug-snapshot */
 static inline void dbg_snapshot_expire_watchdog(void) { }
@@ -61,6 +70,32 @@ typedef struct { int unused; } mm_segment_t;
 #define KERNEL_DS		((mm_segment_t){ 0 })
 #define get_fs()		((mm_segment_t){ 0 })
 #define set_fs(x)		do { (void)(x); } while (0)
+
+/*
+ * The CHUB SRAM is Device memory: the optimized string functions of arm64 may
+ * read it unaligned, which is an alignment fault there. Byte by byte instead.
+ */
+static inline int chub_io_strncmp(const char *a, const char *b, size_t n)
+{
+	for (; n; n--, a++, b++) {
+		unsigned char ca = READ_ONCE(*a), cb = READ_ONCE(*b);
+
+		if (ca != cb)
+			return ca - cb;
+		if (!ca)
+			break;
+	}
+	return 0;
+}
+
+static inline size_t chub_io_strnlen(const char *s, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n && READ_ONCE(s[i]); i++)
+		;
+	return i;
+}
 
 /* strncpy() is gone from mainline */
 static inline char *chub_strncpy(char *dst, const char *src, size_t n)

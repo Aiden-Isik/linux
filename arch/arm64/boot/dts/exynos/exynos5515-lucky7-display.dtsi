@@ -2,17 +2,16 @@
 /*
  * Samsung Galaxy Watch FE (lucky7): display panel and GPU.
  *
- * The panel wiring (reset GPIO, supplies, power sequence) is in the stock
- * board DTBO, which is not available yet. Values marked "TODO live-dt" are
- * guesses from the stock SoC DT and the vendor kernel; check them against a
- * dump of /sys/firmware/fdt from the running stock firmware.
+ * Panel, link and wiring as in the stock lucky7 device tree (R861XXS2CZG3:
+ * panel_drv_0 and s6e36w5x01_watch_fe_small).
  */
 
 &pinctrl_peri {
-	/* stock decon_f_te_on: TE from the panel into DECON's HW trigger */
+	/* stock decon_f_te_on, disp_te_default: TE into DECON's HW trigger */
 	decon_te: decon-te-pins {
 		samsung,pins = "gpc1-0";
 		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <1>;	/* down */
 	};
 };
 
@@ -23,27 +22,19 @@
 };
 
 &dsim {
-	/*
-	 * Link parameters when the bootloader did not leave the link up
-	 * (otherwise they are read back from the hardware). These are the
-	 * s6e36w4x01 (Watch4) values of the stock SoC DT. TODO live-dt
-	 */
+	/* only used when the bootloader did not leave the link up */
 	samsung,hs-clock-mbps = <384>;
 	samsung,esc-clock-mhz = <12>;
 	samsung,pll-pmsk = <0x2 0xec 0x4 0x4ec5>;
-	samsung,cmd-underrun-lp-ref = <1764>;
+	samsung,cmd-underrun-lp-ref = <1355>;
 	status = "okay";
 
 	panel@0 {
 		compatible = "samsung,s6e36w5x01";
 		reg = <0>;
-		/* stock panel_0: gpios = <&gpg3 1 GPIO_ACTIVE_LOW> TODO live-dt */
 		reset-gpios = <&gpg3 1 GPIO_ACTIVE_LOW>;
-		/*
-		 * TODO live-dt: vddi-supply (1.8 V) and vci-supply (3.0 V),
-		 * probably S2MPW03 LDOs; dummy regulators until the PMIC
-		 * driver and the board wiring are known.
-		 */
+		/* AVDD converter. VDD3 (1.8 V, LDO22) is left on by S-Boot. */
+		enable-gpios = <&gpg7 0 GPIO_ACTIVE_HIGH>;
 	};
 };
 

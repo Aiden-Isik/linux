@@ -614,7 +614,7 @@ static struct device_attribute *gyro_attrs[] = {
 
 void initialize_lsm6dsl_gyro_factorytest(struct ssp_data *data)
 {
-	sensors_register(data->gyro_device, data, gyro_attrs, "gyro_sensor");
+	data->gyro_device = sensors_register(data->gyro_device, data, gyro_attrs, "gyro_sensor");
 }
 
 void remove_lsm6dsl_gyro_factorytest(struct ssp_data *data)

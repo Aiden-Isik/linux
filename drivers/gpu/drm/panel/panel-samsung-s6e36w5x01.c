@@ -15,8 +15,10 @@
  * parameter offset is preceded by the "pointing" global parameter command
  * B0 <offset> <register> (DDI_SUPPORT_WRITE_GPARA | DDI_SUPPORT_POINT_GPARA).
  *
- * The power and reset sequence lives in the board DT of the stock
- * firmware, which is not available: it is a guess here (TODO live-dt).
+ * The power and reset sequence and the porches are those of the stock lucky7
+ * device tree (panel_power_on, panel_power_off, s6e36w5x01_watch_fe_small).
+ * The 1.8 V I/O supply (VDD3, LDO22 of the PMIC) is on from the bootloader
+ * and stays on: the driver only switches the analog supply (AVDD).
  *
  * Copyright (c) 2016-2023 Samsung Electronics Co., Ltd.
  * Copyright (c) 2026 Vicy-DE <maier_victor@web.de>
@@ -29,7 +31,6 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/regulator/consumer.h>
 
 #include <video/mipi_display.h>
 
@@ -57,10 +58,10 @@ static bool force_init;
 module_param(force_init, bool, 0444);
 MODULE_PARM_DESC(force_init, "Re-initialise the panel at the first enable");
 
-/* unprepare: also assert reset and cut the supplies (else only sleep in) */
+/* unprepare: also assert reset and switch AVDD off (else only sleep in) */
 static bool power_off = true;
 module_param(power_off, bool, 0644);
-MODULE_PARM_DESC(power_off, "Assert reset and switch supplies off on unprepare");
+MODULE_PARM_DESC(power_off, "Assert reset and switch AVDD off on unprepare");
 
 #define S6E36W5X01_MAX_BRIGHTNESS	255
 #define S6E36W5X01_DEF_BRIGHTNESS	128
@@ -71,7 +72,7 @@ MODULE_PARM_DESC(power_off, "Assert reset and switch supplies off on unprepare")
 #define SMOOTH_DIM_DELAY_PREV_BRIGHTNESS_MS	180
 
 enum s6e36w5x01_state {
-	S6E36W5X01_OFF,		/* supplies off or reset asserted */
+	S6E36W5X01_OFF,		/* AVDD off or reset asserted */
 	S6E36W5X01_SLEEP,	/* powered and initialised, sleep in */
 	S6E36W5X01_ON,		/* sleep out, initialised */
 };
@@ -79,8 +80,8 @@ enum s6e36w5x01_state {
 struct s6e36w5x01 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
-	struct regulator_bulk_data supplies[2];	/* vddi, vci */
 	struct gpio_desc *reset_gpio;
+	struct gpio_desc *avdd_gpio;	/* AVDD converter enable */
 	struct backlight_device *bl;
 
 	struct mutex lock;
@@ -390,44 +391,37 @@ static int s6e36w5x01_lpm_exit(struct s6e36w5x01 *ctx)
 /* ---------------------------------------------------------------------- */
 /* power                                                                    */
 
-/*
- * Guessed (TODO live-dt): the stock board DT has the real "panel_power_on",
- * "panel_reset_lp11" and "panel_power_off" sequences. Reset is gpg3-1,
- * active low (panel_0 node of the stock SoC DT).
- */
+/* stock panel_power_on without its first step (VDD3 on, 1 ms) */
 static int s6e36w5x01_power_on(struct s6e36w5x01 *ctx)
 {
 	int ret;
 
-	ret = regulator_enable(ctx->supplies[0].consumer);	/* vddi */
+	ret = gpiod_direction_output(ctx->avdd_gpio, 1);
 	if (ret)
 		return ret;
-	usleep_range(1000, 2000);
-	ret = regulator_enable(ctx->supplies[1].consumer);	/* vci */
-	if (ret) {
-		regulator_disable(ctx->supplies[0].consumer);
-		return ret;
-	}
-	usleep_range(10000, 11000);
+	msleep(25);
 
-	/* the DSIM link is up (LP-11) at this point: reset pulse */
-	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-	usleep_range(1000, 2000);
+	/* released, asserted, released */
+	ret = gpiod_direction_output(ctx->reset_gpio, 0);
+	if (ret)
+		return ret;
+	usleep_range(100, 200);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	usleep_range(1000, 2000);
+	usleep_range(100, 200);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 	usleep_range(10000, 11000);
 
 	return 0;
 }
 
+/* stock panel_power_off without its last step (VDD3 off) */
 static void s6e36w5x01_power_off(struct s6e36w5x01 *ctx)
 {
+	usleep_range(10000, 11000);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	usleep_range(1000, 2000);
-	regulator_disable(ctx->supplies[1].consumer);		/* vci */
-	usleep_range(1000, 2000);
-	regulator_disable(ctx->supplies[0].consumer);		/* vddi */
+	usleep_range(500, 1000);
+	gpiod_set_value_cansleep(ctx->avdd_gpio, 0);
+	usleep_range(15000, 16000);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -527,16 +521,16 @@ static int s6e36w5x01_unprepare(struct drm_panel *panel)
 }
 
 static const struct drm_display_mode s6e36w5x01_mode = {
-	/* porches of the s6e36w4x01 lcd_info, only used for timing math */
-	.clock = (396 + 1 + 1 + 3) * (396 + 10 + 1 + 6) * 60 / 1000,
+	/* stock porches; without effect on the link in command mode */
+	.clock = (396 + 10 + 2 + 10) * (396 + 16 + 2 + 16) * 60 / 1000,
 	.hdisplay = 396,
-	.hsync_start = 396 + 1,
-	.hsync_end = 396 + 1 + 1,
-	.htotal = 396 + 1 + 1 + 3,
+	.hsync_start = 396 + 10,
+	.hsync_end = 396 + 10 + 2,
+	.htotal = 396 + 10 + 2 + 10,
 	.vdisplay = 396,
-	.vsync_start = 396 + 10,
-	.vsync_end = 396 + 10 + 1,
-	.vtotal = 396 + 10 + 1 + 6,
+	.vsync_start = 396 + 16,
+	.vsync_end = 396 + 16 + 2,
+	.vtotal = 396 + 16 + 2 + 16,
 	.width_mm = 30,
 	.height_mm = 30,
 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
@@ -666,7 +660,7 @@ static int s6e36w5x01_probe(struct mipi_dsi_device *dsi)
 		.scale = BACKLIGHT_SCALE_LINEAR,
 	};
 	struct s6e36w5x01 *ctx;
-	bool boot_on;
+	bool reset_off, avdd_on;
 	int ret;
 
 	ctx = devm_drm_panel_alloc(dev, struct s6e36w5x01, panel,
@@ -679,46 +673,40 @@ static int s6e36w5x01_probe(struct mipi_dsi_device *dsi)
 	mutex_init(&ctx->lock);
 	mipi_dsi_set_drvdata(dsi, ctx);
 
-	/* TODO live-dt: 1.8 V I/O and 3.0 V analog supply names */
-	ctx->supplies[0].supply = "vddi";
-	ctx->supplies[1].supply = "vci";
-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ctx->supplies),
-				      ctx->supplies);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to get supplies\n");
-
 	/*
-	 * Do not touch the reset line yet: if the bootloader left the panel
-	 * running (reset output and deasserted) it is taken over as it is.
+	 * Only read the lines here, prepare() drives them: a panel that the
+	 * bootloader left running is taken over as it is, and its picture
+	 * stays if the display driver does not come up.
 	 */
 	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
 	if (IS_ERR(ctx->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "failed to get reset GPIO\n");
 
-	boot_on = gpiod_get_direction(ctx->reset_gpio) == 0 &&
-		  gpiod_get_value_cansleep(ctx->reset_gpio) == 0;
-	dev_info(dev, "reset line %s at probe%s\n",
-		 boot_on ? "released, panel left on by the bootloader" :
-			   "asserted or input, panel off",
+	ctx->avdd_gpio = devm_gpiod_get(dev, "enable", GPIOD_ASIS);
+	if (IS_ERR(ctx->avdd_gpio))
+		return dev_err_probe(dev, PTR_ERR(ctx->avdd_gpio),
+				     "failed to get AVDD enable GPIO\n");
+
+	/* levels only: the Samsung GPIO driver cannot report the direction */
+	reset_off = gpiod_get_value_cansleep(ctx->reset_gpio) == 0;
+	avdd_on = gpiod_get_value_cansleep(ctx->avdd_gpio) == 1;
+	dev_info(dev, "reset %s, AVDD %s at probe%s\n",
+		 reset_off ? "released" : "asserted",
+		 avdd_on ? "on" : "off",
 		 force_init ? ", full init forced" : "");
 
-	if (boot_on && !force_init) {
-		/* keep the rails up: they were enabled by the bootloader */
-		ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies),
-					    ctx->supplies);
-		if (ret)
-			return dev_err_probe(dev, ret, "failed to enable supplies\n");
-		ret = gpiod_direction_output(ctx->reset_gpio, 0);
+	if (reset_off != avdd_on)
+		return dev_err_probe(dev, -ENODEV,
+				     "panel neither on nor off, left alone\n");
+
+	if (reset_off && !force_init) {
 		ctx->state = S6E36W5X01_ON;
 		ctx->display_on = true;
 		ctx->display_on_time = ktime_get();
 	} else {
-		ret = gpiod_direction_output(ctx->reset_gpio, 1);
 		ctx->state = S6E36W5X01_OFF;
 	}
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to drive reset GPIO\n");
 
 	dsi->lanes = 1;
 	dsi->format = MIPI_DSI_FMT_RGB888;
@@ -752,11 +740,10 @@ static int s6e36w5x01_probe(struct mipi_dsi_device *dsi)
 static void s6e36w5x01_remove(struct mipi_dsi_device *dsi)
 {
 	struct s6e36w5x01 *ctx = mipi_dsi_get_drvdata(dsi);
-	int ret;
 
-	ret = mipi_dsi_detach(dsi);
-	if (ret)
-		dev_err(&dsi->dev, "failed to detach from DSI host: %d\n", ret);
+	/* already detached when the DSI host goes away first */
+	if (dsi->attached)
+		mipi_dsi_detach(dsi);
 
 	drm_panel_remove(&ctx->panel);
 }
