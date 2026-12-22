@@ -25,8 +25,9 @@
  *     cannot be read or makes no sense, or no battery is detected,
  *   - below 15 or above 42 degrees Celsius (range of the full charge current
  *     in the stock device tree),
- *   - after 10 minutes, if there is no temperature sensor or its value has
- *     never changed: latched until the charger input goes away,
+ *   - after 10 minutes, if there is no temperature sensor, its driver is not
+ *     loaded or its value has never changed: latched until the charger input
+ *     goes away,
  *   - when the charger's or the software's safety timer expired, or a
  *     register did not take the value written: latched until the charger
  *     input goes away,
@@ -195,6 +196,7 @@ struct s2mpw03_charger {
 	struct regmap *pmic;
 	struct regmap *fg;
 	struct iio_channel *temp_chan;	/* NULL: no sensor */
+	bool temp_wait;			/* described, but not there yet */
 	struct power_supply *psy;
 	struct delayed_work work;
 	struct mutex lock;		/* everything below */
@@ -244,6 +246,21 @@ static int s2mpw03c_read_result(struct s2mpw03_charger *chg, int ret)
 }
 
 /*
+ * The driver of the sensor may be missing or come later. Do not wait for it:
+ * without this driver nobody would end the charge.
+ */
+static int s2mpw03c_get_temp_chan(struct s2mpw03_charger *chg)
+{
+	struct iio_channel *chan = devm_iio_channel_get(chg->dev, "battery-temp");
+	int ret = PTR_ERR_OR_ZERO(chan);
+
+	chg->temp_wait = ret == -EPROBE_DEFER;
+	if (!ret)
+		chg->temp_chan = chan;
+	return ret == -ENODEV || ret == -EPROBE_DEFER ? 0 : ret;
+}
+
+/*
  * A sensor that always has the same value proves nothing, so remember whether
  * it ever changed. A jump is taken for an error once, the next value counts.
  */
@@ -252,6 +269,13 @@ static void s2mpw03c_read_temp(struct s2mpw03_charger *chg)
 	bool was_ok = chg->temp_ok || !chg->temp_seen;
 	int ret, temp, step;
 
+	if (chg->temp_wait) {
+		ret = s2mpw03c_get_temp_chan(chg);
+		if (ret)
+			dev_err(chg->dev, "battery temperature sensor: %d\n", ret);
+		else if (chg->temp_chan)
+			dev_info(chg->dev, "battery temperature sensor found\n");
+	}
 	if (!chg->temp_chan)
 		return;
 
@@ -811,12 +835,9 @@ static int s2mpw03c_probe(struct platform_device *pdev)
 	if (!chg->chg || !chg->pmic || !chg->fg)
 		return dev_err_probe(dev, -ENODEV, "parent has no regmap\n");
 
-	chg->temp_chan = devm_iio_channel_get(dev, "battery-temp");
-	if (PTR_ERR(chg->temp_chan) == -ENODEV)
-		chg->temp_chan = NULL;
-	if (IS_ERR(chg->temp_chan))
-		return dev_err_probe(dev, PTR_ERR(chg->temp_chan),
-				     "battery temperature sensor\n");
+	ret = s2mpw03c_get_temp_chan(chg);
+	if (ret)
+		return dev_err_probe(dev, ret, "battery temperature sensor\n");
 
 	ret = devm_mutex_init(dev, &chg->lock);
 	if (ret)
@@ -855,7 +876,8 @@ static int s2mpw03c_probe(struct platform_device *pdev)
 	}
 
 	if (!chg->temp_chan)
-		dev_warn(dev, "no battery temperature sensor%s\n",
+		dev_warn(dev, "no battery temperature sensor%s%s\n",
+			 chg->temp_wait ? " yet" : "",
 			 manage ? ", charging is limited to 10 minutes" : "");
 
 	INIT_DELAYED_WORK(&chg->work, s2mpw03c_work);
