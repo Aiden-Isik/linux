@@ -131,7 +131,7 @@ enum s2mpw03_pmic_reg {
 };
 
 /* S2MPW03_PMIC_REG_STATUS1 */
-#define S2MPW03_STATUS1_PWRON		BIT(0)	/* 1 = PWRONB high (key released) */
+#define S2MPW03_STATUS1_PWRON		BIT(0)	/* 1 = power key pressed */
 #define S2MPW03_STATUS1_JIGONB		BIT(1)
 #define S2MPW03_STATUS1_ACOKB		BIT(2)
 #define S2MPW03_STATUS1_MRB		BIT(4)

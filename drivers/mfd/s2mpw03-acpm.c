@@ -17,8 +17,8 @@
  *   read_only=0   writes are passed on (and logged).
  *
  * The PMIC interrupt is not used: its mask registers stay as the bootloader
- * left them and the cells poll. Regulators, RTC and power key have no cells
- * (their vendor drivers write to the PMIC at probe), the RTC block no regmap.
+ * left them and the cells poll. Regulators and RTC have no cells (their vendor
+ * drivers write to the PMIC at probe), the RTC block no regmap.
  *
  * Ported from Samsung's 5.15 vendor driver (drivers/mfd/samsung/pmic/
  * s2mpw03_core.c); the ACPM regmap bus follows drivers/mfd/sec-acpm.c.
@@ -343,6 +343,8 @@ static const struct mfd_cell s2mpw03_devs[] = {
 		    "samsung,s2mpw03-fuelgauge"),
 	MFD_CELL_OF("s2mpw03-charger", NULL, NULL, 0, 0,
 		    "samsung,s2mpw03-charger"),
+	MFD_CELL_OF("s2mpw03-power-key", NULL, NULL, 0, 0,
+		    "samsung,s2mpw03-power-key"),
 };
 
 /* Log a register range (not the INT registers, reading clears them) */
