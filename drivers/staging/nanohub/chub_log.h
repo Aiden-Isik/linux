@@ -53,7 +53,8 @@ struct LOG_BUFFER {
 	char buffer[0];
 };
 
-void chub_printf(struct device * dev, int level, int fw_idx, const char *fmt, ...);
+__printf(4, 5)
+void chub_printf(struct device *dev, int level, int fw_idx, const char *fmt, ...);
 #define nanohub_debug(fmt, ...)			chub_printf(NULL, 'D', 0, fmt, ##__VA_ARGS__)
 #define nanohub_info(fmt, ...)			chub_printf(NULL, 'I', 0, fmt, ##__VA_ARGS__)
 #define nanohub_warn(fmt, ...)			chub_printf(NULL, 'W', 0, fmt, ##__VA_ARGS__)
@@ -66,4 +67,5 @@ void chub_printf(struct device * dev, int level, int fw_idx, const char *fmt, ..
 int contexthub_sync_memlogger(void *chub_p);
 void contexthub_log_active_work(void *chub);
 int contexthub_log_init(void *chub_p);
+void contexthub_log_exit(void *chub_p);
 #endif /* __CHUB_LOG_H_ */

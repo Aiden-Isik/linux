@@ -360,3 +360,20 @@ int contexthub_log_init(void *chub_p)
 
 	return ret;
 }
+
+void contexthub_log_exit(void *chub_p)
+{
+	struct contexthub_ipc_info *chub = chub_p;
+
+	cancel_work_sync(&chub->log_work);
+	debugfs_remove_recursive(dbg_root_dir);
+	dbg_root_dir = NULL;
+	chub_info = NULL;
+	if (chub->log_info) {
+		list_del(&chub->log_info->list);
+		vfree(chub->log_info);
+		chub->log_info = NULL;
+	}
+	vfree(chub->chub_rt_log.buffer);
+	chub->chub_rt_log.buffer = NULL;
+}

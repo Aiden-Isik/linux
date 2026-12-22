@@ -1422,6 +1422,28 @@ static struct device_attribute attributes[] = {
 #endif
 };
 
+static bool p_dbg_dump_vmalloc;
+
+/* the driver state (struct contexthub_ipc_info) is in this memory */
+void chub_dbg_put_memory(void)
+{
+	if (p_dbg_dump && p_dbg_dump_vmalloc)
+		vfree(p_dbg_dump);
+	else if (p_dbg_dump)
+		memunmap(p_dbg_dump);
+	p_dbg_dump = NULL;
+}
+
+void chub_dbg_exit(struct contexthub_ipc_info *chub)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(chub_bin_attrs); i++)
+		device_remove_bin_file(chub->dev, chub_bin_attrs[i]);
+	for (i = 0; i < ARRAY_SIZE(attributes); i++)
+		device_remove_file(chub->dev, &attributes[i]);
+}
+
 void *chub_dbg_get_memory(struct device_node *node)
 {
 	struct device_node *np;
@@ -1430,18 +1452,20 @@ void *chub_dbg_get_memory(struct device_node *node)
 
 	np = of_parse_phandle(node, "memory-region", 0);
 	if (!np)
-		pr_err("%s memory region not parsed!!");
+		pr_err("%s memory region not parsed!!", __func__);
 	else
 		chub_rmem = of_reserved_mem_lookup(np);
+	of_node_put(np);
 
 	/*
 	 * The region is "no-map" in the mainline DT (not in the linear map),
 	 * so map it instead of phys_to_virt(). The driver state lives in it
 	 * as on stock (it survives for ramdumps).
 	 */
-	p_dbg_dump = NULL;
+	chub_dbg_put_memory();
 	if (chub_rmem && chub_rmem->size >= get_dbg_dump_size())
 		p_dbg_dump = memremap(chub_rmem->base, chub_rmem->size, MEMREMAP_WB);
+	p_dbg_dump_vmalloc = !p_dbg_dump;
 	if (!p_dbg_dump) {
 		pr_err("%s: rmem not available, vmalloc instead", __func__);
 		p_dbg_dump = vzalloc(max_t(size_t, SZ_2M, get_dbg_dump_size()));

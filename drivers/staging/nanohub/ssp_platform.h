@@ -33,6 +33,7 @@ void ssp_device_resume(void *ssp_data, struct device *dev);
 void ssp_platform_init(void *ssp_data, void *);
 void ssp_handle_recv_packet(void *ssp_data, char *packet, int packet_len);
 void ssp_platform_start_refrsh_task(void *ssp_data);
+void ssp_platform_cancel_power_on(void *ssp_data);
 
 int sensorhub_power_on(void *ssp_data);
 int sensorhub_reset(void *ssp_data);

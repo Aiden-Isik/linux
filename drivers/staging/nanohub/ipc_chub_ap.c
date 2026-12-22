@@ -169,7 +169,7 @@ retry:
 
 		while (eq != logbuf->dq) {
 			log = &logbuf->log[logbuf->dq];
-			len = strlen((char *)log);
+			len = chub_io_strnlen((char *)log, LOGBUF_DATA_SIZE + 1);
 
 			if (len > 0 && len <= LOGBUF_DATA_SIZE) {
 				char buf[120];
