@@ -32,13 +32,18 @@
  *   - after 8 minutes of top-off at full voltage (stock second full stage);
  *     on again when the battery fell 100 mV below the float voltage.
  * EN_CHG is switched on only to end one of these pauses. A charger the
- * bootloader left disabled stays disabled, unless enable=1.
+ * bootloader left disabled stays disabled, unless enable=1. When the driver
+ * goes (module removal, restart, power off) while the battery is full, EN_CHG
+ * is switched on again; after any other stop it stays off. After a crash in a
+ * pause it is off too, and only enable=1 brings it back for sure.
  *
  * Never written: watchdog, top-off timer, manual reset, input voltage
  * regulation, top-off current, IN2BAT, ship mode, OTP and trim registers.
  *
  * With read_only=1 in the s2mpw03-acpm module, manage=1 is a dry run: the
- * core logs and refuses the writes.
+ * core logs and refuses the writes. With chg_switch=1 there, EN_CHG alone can
+ * be written. Voltage and current then stay as the bootloader left them, and
+ * charging stops if they are above the highest values of the stock device tree.
  */
 
 #include <linux/bitfield.h>
@@ -73,7 +78,7 @@ MODULE_PARM_DESC(enable, "With manage=1, also enable charging if the bootloader 
 #define S2MPW03C_REG_STATUS2		0x09
 #define S2MPW03C_REG_STATUS3		0x0a
 #define S2MPW03C_REG_STATUS4		0x0b
-#define S2MPW03C_REG_CTRL1		0x0c
+#define S2MPW03C_REG_CTRL1		S2MPW03_CHG_REG_CTRL1
 #define S2MPW03C_REG_CTRL2		0x0d
 #define S2MPW03C_REG_CTRL3		0x0e
 #define S2MPW03C_REG_CTRL4		0x0f
@@ -96,7 +101,7 @@ MODULE_PARM_DESC(enable, "With manage=1, also enable charging if the bootloader 
 #define STATUS2_TMROUT			BIT(2)
 #define STATUS2_DET_BAT			BIT(7)
 #define STATUS3_CV_OK			BIT(6)
-#define CTRL1_EN_CHG			BIT(7)
+#define CTRL1_EN_CHG			S2MPW03_CHG_CTRL1_EN_CHG
 
 /* FG block registers read for the supervision */
 #define S2MPW03C_FG_REG_RVBAT		0x04
@@ -187,7 +192,8 @@ struct s2mpw03_charger {
 	bool paused;			/* we switched EN_CHG off */
 	unsigned long paused_since;
 	bool full;			/* resting after a full charge */
-	bool dry_run;			/* the core refuses our writes */
+	bool dry_run;			/* the core refuses to switch EN_CHG */
+	bool caps_refused;		/* ... to lower voltage and current */
 	enum s2mpw03c_stop stop;
 	unsigned long stop_since;
 	unsigned long chg_since;	/* start of this charge */
@@ -244,9 +250,13 @@ static int s2mpw03c_set(struct s2mpw03_charger *chg, unsigned int reg,
 
 	ret = regmap_update_bits(chg->chg, reg, mask, val);
 	if (ret == -EPERM) {
-		if (!chg->dry_run)
-			dev_warn(chg->dev, "writes are refused, this is a dry run\n");
-		chg->dry_run = true;
+		if (reg != S2MPW03C_REG_CTRL1) {
+			chg->caps_refused = true;
+		} else {
+			if (!chg->dry_run)
+				dev_warn(chg->dev, "writes are refused, this is a dry run\n");
+			chg->dry_run = true;
+		}
 		return 0;
 	}
 	if (!ret)
@@ -268,6 +278,11 @@ static int s2mpw03c_enforce_caps(struct s2mpw03_charger *chg, const u8 *snap)
 {
 	int cv = s2mpw03c_snap_cv(snap), cc = s2mpw03c_snap_cc(snap);
 	int ret;
+
+	/* Asked once is enough. Watch for values nobody can have wanted. */
+	if (chg->caps_refused)
+		return cv > S2MPW03C_CV_CAP_MAX_UV || cc > S2MPW03C_CC_CAP_MAX_UA ?
+		       -EPERM : 0;
 
 	if (cv > chg->cv_cap_uv) {
 		dev_info(chg->dev, "float voltage %d uV, lowering to %u\n",
@@ -712,9 +727,11 @@ static int s2mpw03c_probe(struct platform_device *pdev)
 }
 
 /*
- * Nobody watches the charger from here on. Give it back as the bootloader
- * left it (with the lowered voltage and current), but do not restart a
- * charge that was stopped for a fault.
+ * Module removal, restart and power off: nobody watches the charger from here
+ * on. The next stage (bootloader, charging while off) may rely on EN_CHG, so
+ * switch it on again, but do not restart a charge that was stopped for a fault.
+ * Taking the watch off the charger ends the fault. The vendor driver enables
+ * charging on shutdown in any case.
  */
 static void s2mpw03c_remove(struct platform_device *pdev)
 {
@@ -722,23 +739,13 @@ static void s2mpw03c_remove(struct platform_device *pdev)
 
 	cancel_delayed_work_sync(&chg->work);
 	guard(mutex)(&chg->lock);
-	if (chg->paused && chg->boot_en_chg && chg->stop <= STOP_FULL)
-		s2mpw03c_set(chg, S2MPW03C_REG_CTRL1, CTRL1_EN_CHG, CTRL1_EN_CHG);
-}
-
-/*
- * The vendor driver enables charging here in any case. The next stage (boot-
- * loader, charging while off) may rely on it, and a watch that never charges
- * again cannot be recovered, so restore the bootloader's setting.
- */
-static void s2mpw03c_shutdown(struct platform_device *pdev)
-{
-	struct s2mpw03_charger *chg = platform_get_drvdata(pdev);
-
-	cancel_delayed_work_sync(&chg->work);
-	guard(mutex)(&chg->lock);
-	if (chg->paused && chg->boot_en_chg)
-		s2mpw03c_set(chg, S2MPW03C_REG_CTRL1, CTRL1_EN_CHG, CTRL1_EN_CHG);
+	if (!chg->paused || !(chg->boot_en_chg || enable))
+		return;
+	if (chg->stop > STOP_FULL)
+		dev_warn(chg->dev, "charging stays off: %s\n",
+			 s2mpw03c_stop_name[chg->stop]);
+	else if (!s2mpw03c_set(chg, S2MPW03C_REG_CTRL1, CTRL1_EN_CHG, CTRL1_EN_CHG))
+		dev_info(chg->dev, "charging enabled again\n");
 }
 
 static int s2mpw03c_suspend(struct device *dev)
@@ -772,7 +779,7 @@ static struct platform_driver s2mpw03c_driver = {
 	},
 	.probe = s2mpw03c_probe,
 	.remove = s2mpw03c_remove,
-	.shutdown = s2mpw03c_shutdown,
+	.shutdown = s2mpw03c_remove,
 	.id_table = s2mpw03c_id,
 };
 module_platform_driver(s2mpw03c_driver);
