@@ -71,4 +71,11 @@ struct acpm_handle *devm_acpm_get_by_node(struct device *dev,
 					  struct device_node *np);
 struct acpm_handle *devm_acpm_get_by_phandle(struct device *dev);
 
+/*
+ * Tell the firmware the rate in Hz that a clock has at the start. Some firmware
+ * wants it once before the first set_rate().
+ */
+int acpm_dvfs_init_rate(struct acpm_handle *handle, unsigned int acpm_chan_id,
+			unsigned int clk_id, unsigned long rate);
+
 #endif /* __EXYNOS_ACPM_PROTOCOL_H */
