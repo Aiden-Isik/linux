@@ -13,8 +13,9 @@
  * register 0), Vout 5.0 V, AP mode 0.
  *
  * Without a kick the pad stops the power about 150 s after placing and does
- * not start again until the watch is lifted. The kick, bit 7 of the command
- * register, is the only thing this driver ever writes. Output voltage and
+ * not start again until the watch is lifted. The driver writes the kick, bit 7
+ * of the command register, and with rx_id= the packet that tells the pad the
+ * id of the watch, as the vendor's driver does; nothing else. Output voltage and
  * current, AP mode, flags, interrupts and the enable pin are left alone.
  *
  * The kick is meant to be a protection: it stops, and with it the charging,
@@ -61,6 +62,12 @@
 #define P9222_ADC_IOUT_REG		0x44	/* 16 bit LE, mA */
 #define P9222_COMMAND_REG		0x4e
 #define P9222_CMD_SS_WATCHDOG		BIT(7)	/* kick */
+#define P9222_CMD_SEND_RX_DATA		BIT(0)	/* send the packet below */
+#define P9222_PACKET_HEADER_REG		0x50
+#define P9222_HEADER_AFC_CONF		0x28
+#define P9222_RX_DATA_COM_REG		0x51
+#define P9222_RX_DATA_COM_RX_ID		0x0e
+#define P9222_RX_DATA_VALUE0_REG	0x52
 #define P9222_TX_DATA_REG		0x58	/* 0x01 = TX id follows */
 #define P9222_TX_DATA_TX_ID		0x01
 #define P9222_WPC_FLAG_REG		0x80
@@ -82,6 +89,15 @@ MODULE_PARM_DESC(poll_ms, "Slow poll interval in ms (default 5000, min 500)");
 static unsigned int kick_ms = 10000;
 module_param(kick_ms, uint, 0644);
 MODULE_PARM_DESC(kick_ms, "Interval of the watchdog kick in ms (default 10000, 0 = never write)");
+
+/* vendor: "p9222,rx_id", sent 29 times, every 500 ms, once the TX id is known */
+static unsigned int rx_id;
+module_param(rx_id, uint, 0644);
+MODULE_PARM_DESC(rx_id, "Id to send to the pad after placing (stock 0x56, default 0 = never send)");
+
+static unsigned int rx_id_count = 29;
+module_param(rx_id_count, uint, 0644);
+MODULE_PARM_DESC(rx_id_count, "How often to send the id (default 29)");
 
 static unsigned int kick_max_min = 60;
 module_param(kick_max_min, uint, 0644);
@@ -112,6 +128,9 @@ struct p9222_wpc {
 	unsigned long online_since;	/* jiffies */
 	unsigned long next_kick;	/* jiffies */
 	unsigned int kicks;
+	u8 tx_id;			/* 0 = not known */
+	unsigned int rx_ids;		/* packets sent or tried */
+	unsigned long next_rx_id;	/* jiffies */
 
 	struct delayed_work work;
 	unsigned long fast_until;	/* jiffies */
@@ -200,6 +219,88 @@ static const char *p9222_stop_reason(struct p9222_wpc *chip, int *val)
 }
 
 /*
+ * Commands are written by the one work item only, so they cannot overlap. The
+ * receiver clears a bit when it is done: wait for that before the next one.
+ */
+static int p9222_wait_idle(struct p9222_wpc *chip)
+{
+	unsigned int cmd;
+	int i, ret;
+
+	for (i = 0; i < 8; i++) {
+		ret = regmap_read(chip->regmap, P9222_COMMAND_REG, &cmd);
+		if (ret)
+			return ret;
+		if (!cmd)
+			return 0;
+		msleep(50);
+	}
+	dev_warn(chip->dev, "command register stays at 0x%02x\n", cmd);
+	return -EBUSY;
+}
+
+/* Is there something to look after, and may we? */
+static bool p9222_may_write(struct p9222_wpc *chip)
+{
+	const char *why;
+	int val;
+
+	if (chip->kick_stopped)
+		return false;
+
+	/* no input at the charger yet, or no charger driver: nothing to keep */
+	if (p9222_supply_get("s2mpw03-charger", POWER_SUPPLY_PROP_ONLINE, &val) ||
+	    !val)
+		return false;
+
+	why = p9222_stop_reason(chip, &val);
+	if (why) {
+		chip->kick_stopped = true;
+		dev_warn(chip->dev, "stopped after %u kicks, %u ids: %s (%d)\n",
+			 chip->kicks, chip->rx_ids, why, val);
+		return false;
+	}
+	return true;
+}
+
+/* Tell the pad who we are. Nothing in this packet sets anything here. */
+static void p9222_send_rx_id(struct p9222_wpc *chip)
+{
+	unsigned int id = READ_ONCE(rx_id), after = 0xff;
+	int ret;
+
+	if (!id || id > 0xff || !chip->tx_id ||
+	    chip->rx_ids >= READ_ONCE(rx_id_count) ||
+	    time_before(jiffies, chip->next_rx_id) || !p9222_may_write(chip))
+		return;
+
+	chip->next_rx_id = jiffies + msecs_to_jiffies(450);
+	chip->rx_ids++;
+	ret = p9222_wait_idle(chip);
+	if (!ret)
+		ret = regmap_write(chip->regmap, P9222_PACKET_HEADER_REG,
+				   P9222_HEADER_AFC_CONF);
+	if (!ret)
+		ret = regmap_write(chip->regmap, P9222_RX_DATA_COM_REG,
+				   P9222_RX_DATA_COM_RX_ID);
+	if (!ret)
+		ret = regmap_write(chip->regmap, P9222_RX_DATA_VALUE0_REG, id);
+	if (!ret)
+		ret = regmap_write(chip->regmap, P9222_COMMAND_REG,
+				   P9222_CMD_SEND_RX_DATA);
+	if (ret) {
+		dev_warn(chip->dev, "id packet %u failed: %d\n", chip->rx_ids, ret);
+		return;
+	}
+	if (chip->rx_ids <= 3 || chip->rx_ids == READ_ONCE(rx_id_count)) {
+		msleep(100);
+		ret = regmap_read(chip->regmap, P9222_COMMAND_REG, &after);
+		dev_info(chip->dev, "id packet %u (0x%02x) sent, command register after 100 ms: 0x%02x (%d)\n",
+			 chip->rx_ids, id, after, ret);
+	}
+}
+
+/*
  * Kick the watchdog. The register takes commands only: the receiver clears a
  * bit when it has carried the command out, and other bits end the power
  * transfer or toggle the output. So bit 7 is written alone, without the
@@ -208,28 +309,16 @@ static const char *p9222_stop_reason(struct p9222_wpc *chip, int *val)
 static void p9222_kick_watchdog(struct p9222_wpc *chip)
 {
 	unsigned int ms = READ_ONCE(kick_ms), after = 0;
-	const char *why;
-	int i, ret, val;
+	int i, ret;
 
-	if (!ms || chip->kick_stopped || time_before(jiffies, chip->next_kick))
+	if (!ms || time_before(jiffies, chip->next_kick) || !p9222_may_write(chip))
 		return;
-
-	/* no input at the charger yet, or no charger driver: nothing to keep */
-	if (p9222_supply_get("s2mpw03-charger", POWER_SUPPLY_PROP_ONLINE, &val) ||
-	    !val)
-		return;
-
-	why = p9222_stop_reason(chip, &val);
-	if (why) {
-		chip->kick_stopped = true;
-		dev_warn(chip->dev, "watchdog kick stopped after %u: %s (%d)\n",
-			 chip->kicks, why, val);
-		return;
-	}
 
 	for (i = 1; i <= P9222_KICK_TRIES; i++) {
-		ret = regmap_write(chip->regmap, P9222_COMMAND_REG,
-				   P9222_CMD_SS_WATCHDOG);
+		ret = p9222_wait_idle(chip);
+		if (!ret)
+			ret = regmap_write(chip->regmap, P9222_COMMAND_REG,
+					   P9222_CMD_SS_WATCHDOG);
 		if (!ret)
 			break;
 		dev_warn(chip->dev, "watchdog kick failed, try %d: %d\n", i, ret);
@@ -267,13 +356,16 @@ static void p9222_went_online(struct p9222_wpc *chip)
 	chip->next_kick = jiffies;
 	chip->kick_stopped = false;
 	chip->kicks = 0;
+	chip->rx_ids = 0;
+	chip->next_rx_id = jiffies;
 
 	p9222_read_u16(chip, P9222_ADC_VOUT_REG, &vout);
 	p9222_read_u16(chip, P9222_ADC_VRECT_REG, &vrect);
 	regmap_read(chip->regmap, P9222_WPC_FLAG_REG, &flag);
 	regmap_bulk_read(chip->regmap, P9222_TX_DATA_REG, tx, sizeof(tx));
+	chip->tx_id = tx[0] == P9222_TX_DATA_TX_ID ? tx[1] : 0;
 	dev_info(chip->dev, "on wireless charger (Vout %u mV, Vrect %u mV, TX id 0x%02x, watchdog %s)\n",
-		 vout, vrect, tx[0] == P9222_TX_DATA_TX_ID ? tx[1] : 0,
+		 vout, vrect, chip->tx_id,
 		 flag & P9222_WATCHDOG_DIS ? "off" : "on");
 }
 
@@ -318,14 +410,15 @@ static void p9222_work(struct work_struct *work)
 			WRITE_ONCE(chip->online, true);
 			changed = true;
 		}
+		p9222_send_rx_id(chip);
 		p9222_kick_watchdog(chip);
 	} else if (chip->online && ++chip->misses >= P9222_OFF_MISSES) {
 		chip->misses = 0;
 		WRITE_ONCE(chip->online, false);
 		changed = true;
-		dev_info(chip->dev, "left wireless charger after %u s, %u kicks\n",
+		dev_info(chip->dev, "left wireless charger after %u s, %u kicks, %u ids\n",
 			 jiffies_to_msecs(jiffies - chip->online_since) / 1000,
-			 chip->kicks);
+			 chip->kicks, chip->rx_ids);
 	}
 
 	if (changed)
@@ -333,7 +426,9 @@ static void p9222_work(struct work_struct *work)
 
 	p9222_check_det(chip);
 
-	if (chip->misses || time_before(jiffies, READ_ONCE(chip->fast_until)))
+	if (chip->misses || time_before(jiffies, READ_ONCE(chip->fast_until)) ||
+	    (chip->online && !chip->kick_stopped && READ_ONCE(rx_id) &&
+	     chip->tx_id && chip->rx_ids < READ_ONCE(rx_id_count)))
 		delay = P9222_FAST_POLL_MS;
 	else
 		delay = max(READ_ONCE(poll_ms), P9222_FAST_POLL_MS);
