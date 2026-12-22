@@ -649,7 +649,8 @@ static const struct samsung_gate_clock top_gate_clks[] __initconst = {
 	GATE(CLK_GOUT_CMU_DPU_BUS, "gout_cmu_dpu_bus",
 	     "mout_cmu_dpu_bus",
 	     CLK_CON_GAT_GATE_CLKCMU_DPU_BUS,
-	     21, 0, 0),
+	     /* feeds the bootloader's display and the registers of BLK_DPU */
+	     21, CLK_IS_CRITICAL, 0),
 
 	/* FSYS */
 	GATE(CLK_GOUT_CMU_FSYS_BUS, "gout_cmu_fsys_bus",
