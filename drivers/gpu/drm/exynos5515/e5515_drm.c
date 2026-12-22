@@ -25,7 +25,6 @@
  */
 
 #include <linux/aperture.h>
-#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/iopoll.h>
@@ -74,6 +73,22 @@ static bool psr;
 module_param(psr, bool, 0644);
 MODULE_PARM_DESC(psr, "Mask the TE trigger after each frame (panel self refresh)");
 
+/*
+ * Go through the whole probe, log what was found, but stop before anything
+ * is written or the simple framebuffer is removed.
+ */
+static bool dryrun;
+module_param(dryrun, bool, 0444);
+MODULE_PARM_DESC(dryrun, "Probe without taking the display over (ends with -ENODEV)");
+
+/*
+ * By default only a display that the bootloader left running is taken over.
+ * Without it nothing is known to work, and the simple framebuffer stays.
+ */
+static bool cold_init;
+module_param(cold_init, bool, 0444);
+MODULE_PARM_DESC(cold_init, "Also start when the bootloader left the display off");
+
 struct e5515_cal_regs e5515_cal_regs;
 
 struct e5515_dpu {
@@ -85,8 +100,6 @@ struct e5515_dpu {
 	struct drm_encoder *encoder;
 	struct drm_connector *connector;
 	struct drm_bridge *bridge;	/* DSIM */
-
-	struct clk *aclk;
 
 	int dpp_id;			/* decon_idma_type: 0 VG0, 1 G0, 2 G1 */
 	unsigned long dpp_attr;
@@ -420,6 +433,10 @@ static void e5515_crtc_atomic_enable(struct drm_crtc *crtc,
 		 ret == -EBUSY ? "taken over from the bootloader" : "initialised",
 		 dpu->lcd.xres, dpu->lcd.yres, dpu->lcd.fps);
 
+	/* the trigger is masked now: let a frame that is on its way finish */
+	if (ret == -EBUSY)
+		msleep(20);
+
 	/* interrupts are not used, keep them masked and cleared */
 	decon_reg_set_int(DECON_ID, &dpu->psr, 0);
 
@@ -714,10 +731,10 @@ static int e5515_decon_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/* DPU bus clock from CMU_TOP; auto-gated, kept enabled for its users */
-	dpu->aclk = devm_clk_get_optional_enabled(dev, "aclk");
-	if (IS_ERR(dpu->aclk))
-		return dev_err_probe(dev, PTR_ERR(dpu->aclk), "no aclk\n");
+	/* normally held by the DSIM already, which also checked the power */
+	ret = e5515_hold_bus_clock(dev);
+	if (ret)
+		return ret;
 
 	/* buffers are scanned out through physical addresses (no SysMMU) */
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
@@ -732,6 +749,12 @@ static int e5515_decon_probe(struct platform_device *pdev)
 
 	dpu->boot_on = decon_reg_get_run_status(DECON_ID);
 	e5515_decon_log_boot_state(dpu);
+
+	if (!cold_init && (!dpu->boot_on || !e5515_dsim_link_is_up(dpu->bridge)))
+		return dev_err_probe(dev, -ENODEV,
+				     "bootloader display not running (DECON %d, link %d), left alone\n",
+				     dpu->boot_on,
+				     e5515_dsim_link_is_up(dpu->bridge));
 
 	ret = drmm_mode_config_init(drm);
 	if (ret)
@@ -778,6 +801,10 @@ static int e5515_decon_probe(struct platform_device *pdev)
 	drm_connector_attach_encoder(dpu->connector, dpu->encoder);
 
 	drm_mode_config_reset(drm);
+
+	if (dryrun)
+		return dev_err_probe(dev, -ENODEV,
+				     "dry run: ready to take over, nothing changed\n");
 
 	/* last thing before registering: take over from simpledrm/simplefb */
 	ret = aperture_remove_all_conflicting_devices(e5515_drm_driver.name);

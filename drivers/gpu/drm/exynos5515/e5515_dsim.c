@@ -13,6 +13,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
 #include <linux/math64.h>
@@ -36,12 +37,10 @@
 
 /*
  * Link defaults, used when the bootloader did not leave the link running
- * and the device tree does not say otherwise. They are the s6e36w4x01
- * values of the stock SoC device tree (s5e5515-display-lcd.dtsi); the
- * lucky7 board DT (DTBO) with the s6e36w5x01 timings is not available.
- * When the link is up at probe the bootloader's PLL/lane setup is read
- * back and used instead (see e5515_dsim_readback()).
- * TODO live-dt: check against the panel lcd_info node of the live DT.
+ * and the device tree does not say otherwise: the values of the panel node
+ * s6e36w5x01_watch_fe_small in the stock lucky7 device tree. When the link
+ * is up at probe the bootloader's PLL/lane setup is read back and used
+ * instead (see e5515_dsim_readback()).
  */
 #define DSIM_DEF_HS_CLK		384		/* Mbps per lane */
 #define DSIM_DEF_ESC_CLK	12		/* MHz */
@@ -49,11 +48,14 @@
 #define DSIM_DEF_PMS_M		0xec
 #define DSIM_DEF_PMS_S		0x4
 #define DSIM_DEF_PMS_K		0x4ec5
-#define DSIM_DEF_LP_REF		1764		/* cmd mode underrun detect */
+#define DSIM_DEF_LP_REF		1355		/* cmd mode underrun detect */
 #define DSIM_OSC_MHZ		26		/* DPHY PLL reference (OSCCLK) */
 
 /* PMU: MIPI_PHY_CONTROL, bit 0 = isolation bypass (phy-exynos-mipi-dsim.c) */
 #define PMU_MIPI_PHY_ISO_OFFSET	0x714
+
+/* PMU: DPU_STATUS, bit 0 = display block powered (stock pd-disp, 0x12861d00) */
+#define PMU_DPU_STATUS		0x1d04
 
 #define DSIM_CMD_TIMEOUT_US	50000
 
@@ -73,6 +75,45 @@ static inline struct e5515_dsim *host_to_dsim(struct mipi_dsi_host *h)
 	return container_of(h, struct e5515_dsim, host);
 }
 
+/*
+ * The DPU bus clock also feeds the bootloader's picture (simple-framebuffer)
+ * and every register access of DECON, DPP and DSIM. It is taken once, before
+ * the first access, and deliberately never given back: neither a failed probe
+ * nor an unbind may stop it under a running display.
+ */
+int e5515_hold_bus_clock(struct device *dev)
+{
+	static DEFINE_MUTEX(lock);
+	static struct clk *held;
+	struct clk *clk;
+	int ret;
+
+	guard(mutex)(&lock);
+
+	if (held)
+		return 0;
+
+	clk = clk_get(dev, "aclk");
+	if (IS_ERR(clk))
+		return dev_err_probe(dev, PTR_ERR(clk), "no aclk\n");
+
+	ret = clk_prepare_enable(clk);
+	if (ret) {
+		clk_put(clk);
+		return dev_err_probe(dev, ret, "failed to enable aclk\n");
+	}
+
+	held = clk;
+	dev_info(dev, "aclk %lu Hz\n", clk_get_rate(clk));
+
+	return 0;
+}
+
+bool e5515_dsim_link_is_up(struct drm_bridge *bridge)
+{
+	return bridge_to_dsim(bridge)->on;
+}
+
 static u32 e5515_dsim_lane_mask(u32 data_lanes)
 {
 	u32 lanes = DSIM_LANE_CLOCK;
@@ -88,9 +129,6 @@ static void e5515_dsim_phy_power(struct e5515_dsim *dsim, bool on)
 {
 	int ret;
 
-	if (!dsim->pmu)
-		return;
-
 	ret = regmap_update_bits(dsim->pmu, dsim->phy_iso_offset, BIT(0),
 				 on ? BIT(0) : 0);
 	if (ret)
@@ -100,8 +138,7 @@ static void e5515_dsim_phy_power(struct e5515_dsim *dsim, bool on)
 
 /*
  * Log (and use) what the bootloader programmed: the PLL PMSK values, the
- * lane count and the command mode underrun reference. These are what the
- * lucky7 board DT would tell us.
+ * lane count and the command mode underrun reference.
  */
 static void e5515_dsim_readback(struct e5515_dsim *dsim)
 {
@@ -544,6 +581,7 @@ static int e5515_dsim_probe(struct platform_device *pdev)
 	struct device_node *np = dev->of_node;
 	struct e5515_dsim *dsim;
 	void __iomem *base;
+	u32 pd = 0;
 	int ret;
 
 	dsim = devm_drm_bridge_alloc(dev, struct e5515_dsim, bridge,
@@ -572,15 +610,23 @@ static int e5515_dsim_probe(struct platform_device *pdev)
 	e5515_dsim_cal.res.ss_regs = base;
 
 	dsim->pmu = syscon_regmap_lookup_by_phandle(np, "samsung,pmu-syscon");
-	if (IS_ERR(dsim->pmu)) {
-		dev_warn(dev, "no PMU syscon, DPHY isolation left alone\n");
-		dsim->pmu = NULL;
-	}
+	if (IS_ERR(dsim->pmu))
+		return dev_err_probe(dev, PTR_ERR(dsim->pmu), "no PMU syscon\n");
 	dsim->phy_iso_offset = PMU_MIPI_PHY_ISO_OFFSET;
 	of_property_read_u32(np, "samsung,phy-isolation-offset",
 			     &dsim->phy_iso_offset);
 
 	e5515_dsim_parse_dt(dsim);
+
+	/* a register access without power or clock would hang the bus */
+	ret = regmap_read(dsim->pmu, PMU_DPU_STATUS, &pd);
+	if (ret || !(pd & BIT(0)))
+		return dev_err_probe(dev, ret ?: -ENODEV,
+				     "display block is not powered (0x%08x)\n", pd);
+
+	ret = e5515_hold_bus_clock(dev);
+	if (ret)
+		return ret;
 
 	dev_info(dev, "DSIM version 0x%08x, CLK_CTRL 0x%08x, PLL_STAT0 0x%08x\n",
 		 dsim_read(DSIM_ID, DSIM_VERSION),
