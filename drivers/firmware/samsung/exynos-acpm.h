@@ -13,6 +13,7 @@ struct acpm_xfer {
 	size_t txcnt;
 	size_t rxcnt;
 	unsigned int acpm_chan_id;
+	bool urgent;	/* may use the last free sequence numbers */
 };
 
 struct acpm_handle;

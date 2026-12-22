@@ -150,6 +150,7 @@ int acpm_pmic_write_reg(struct acpm_handle *handle,
 
 	acpm_pmic_init_write_cmd(cmd, type, reg, chan, value);
 	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
+	xfer.urgent = true;
 
 	ret = acpm_do_xfer(handle, &xfer);
 	if (ret)
@@ -190,6 +191,7 @@ int acpm_pmic_bulk_write(struct acpm_handle *handle,
 
 	acpm_pmic_init_bulk_write_cmd(cmd, type, reg, chan, count, buf);
 	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
+	xfer.urgent = true;
 
 	ret = acpm_do_xfer(handle, &xfer);
 	if (ret)
@@ -220,6 +222,7 @@ int acpm_pmic_update_reg(struct acpm_handle *handle,
 
 	acpm_pmic_init_update_cmd(cmd, type, reg, chan, value, mask);
 	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
+	xfer.urgent = true;
 
 	ret = acpm_do_xfer(handle, &xfer);
 	if (ret)
