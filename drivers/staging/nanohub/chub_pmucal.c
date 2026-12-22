@@ -183,17 +183,24 @@ bool chub_pmucal_cm55_running(void)
 	return chub_pmu_bit0(0x3500) || chub_pmu_bit0(0x3504);
 }
 
-int chub_pmucal_sram_on(void)
+int chub_pmucal_sram_config(void)
+{
+	return pmu ? regmap_write(pmu, MEMORY_CTRL_CHUB_OUT, CHUB_SRAM_BANKS) : -ENODEV;
+}
+
+/*
+ * A set bit in MEMORY_CTRL_CHUB_IN is a bank that is off. All of them read as
+ * off until the CHUB block has power, so this is for after cal_chub_on() or
+ * cal_chub_reset_release_config(). Samsung reads it only when the low power
+ * display switches its own bank, with the CHUB running.
+ */
+int chub_pmucal_sram_wait(void)
 {
 	unsigned int val;
 	int ret;
 
 	if (!pmu)
 		return -ENODEV;
-
-	ret = regmap_write(pmu, MEMORY_CTRL_CHUB_OUT, CHUB_SRAM_BANKS);
-	if (ret)
-		return ret;
 
 	/* the CHUB firmware is in all banks but 4 to 6 */
 	ret = regmap_read_poll_timeout(pmu, MEMORY_CTRL_CHUB_IN, val,

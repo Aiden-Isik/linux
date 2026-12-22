@@ -91,6 +91,7 @@ MODULE_PARM_DESC(fw_name, "CHUB firmware file (default: os.checked.bin)");
 
 static DEFINE_MUTEX(poweron_mutex);
 static enum chub_stage stage_done;	/* resets with the module */
+static bool block_powered;		/* by us, also if stage 1 failed later */
 
 bool contexthub_auto_reset(void)
 {
@@ -507,6 +508,9 @@ static int contexthub_reset_prepare(struct contexthub_ipc_info *chub)
 		nanohub_err("%s: reset release cfg fail\n", __func__);
 		return ret;
 	}
+	ret = chub_pmucal_sram_wait();
+	if (ret)
+		return ret;
 
 	/* baaw config */
 	nanohub_dev_info(chub->dev, "%s: tzpc and baaw set\n", __func__);
@@ -817,11 +821,14 @@ static int contexthub_block_on(struct contexthub_ipc_info *chub)
 		return -EBUSY;
 	}
 
-	ret = chub_pmucal_sram_on();
+	/* the banks answer only when the block has power, see below */
+	ret = chub_pmucal_sram_config();
 	if (ret)
 		return ret;
 
-	if (chub_pmucal_cpu_running()) {
+	if (block_powered) {
+		nanohub_dev_info(chub->dev, "block was powered before, only checked again\n");
+	} else if (chub_pmucal_cpu_running()) {
 		/* left running: Samsung's reset sequence instead of the first power on */
 		nanohub_dev_warn(chub->dev, "CHUB is already running, reset\n");
 		ret = cal_chub_reset_assert() ?: cal_chub_reset_release_config();
@@ -835,6 +842,11 @@ static int contexthub_block_on(struct contexthub_ipc_info *chub)
 			nanohub_dev_warn(chub->dev, "CHUB_CONFIGURATION is off, release config\n");
 			ret = cal_chub_reset_release_config();
 		}
+	}
+	if (!ret) {
+		block_powered = true;
+		/* nothing in the block is touched before the SRAM is on */
+		ret = chub_pmucal_sram_wait();
 	}
 	if (!ret)
 		ret = contexthub_set_baaw(chub);
@@ -1303,8 +1315,9 @@ void contexthub_bootup_exit(struct contexthub_ipc_info *chub)
 		}
 	}
 	atomic_set(&chub->chub_status, CHUB_ST_NO_POWER);
-	if (stage_done >= CHUB_STAGE_BLOCK && cal_chub_reset_assert())
+	if (block_powered && cal_chub_reset_assert())
 		nanohub_dev_err(chub->dev, "CHUB not stopped\n");
+	block_powered = false;
 	stage_done = CHUB_STAGE_STATE;
 	mutex_unlock(&poweron_mutex);
 
