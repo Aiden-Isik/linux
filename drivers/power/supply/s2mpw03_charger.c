@@ -185,6 +185,8 @@ struct s2mpw03_charger {
 	/* supervision */
 	bool boot_en_chg;		/* EN_CHG as the bootloader left it */
 	bool paused;			/* we switched EN_CHG off */
+	unsigned long paused_since;
+	bool full;			/* resting after a full charge */
 	bool dry_run;			/* the core refuses our writes */
 	enum s2mpw03c_stop stop;
 	unsigned long stop_since;
@@ -307,8 +309,20 @@ static bool s2mpw03c_expired(unsigned long since, unsigned int seconds)
 static void s2mpw03c_new_charge(struct s2mpw03_charger *chg, unsigned int seconds)
 {
 	chg->chg_since = jiffies;
+	chg->paused_since = jiffies;
 	chg->chg_time_s = seconds;
 	chg->topoff = false;
+	chg->full = false;
+}
+
+/* top-off current reached at full voltage, or the charger is done by itself */
+static bool s2mpw03c_topoff(const u8 *snap)
+{
+	u8 s1 = SNAP(snap, S2MPW03C_REG_STATUS1);
+
+	return (s1 & STATUS1_CHG_DONE) ||
+	       ((s1 & STATUS1_TOP_OFF) &&
+		(SNAP(snap, S2MPW03C_REG_STATUS3) & STATUS3_CV_OK));
 }
 
 /* Is there a reason not to charge right now? */
@@ -339,7 +353,7 @@ static enum s2mpw03c_stop s2mpw03c_check(struct s2mpw03_charger *chg, const u8 *
 	if (SNAP(snap, S2MPW03C_REG_STATUS2) & STATUS2_TMROUT)
 		return STOP_HW_TIMER;
 
-	if (chg->stop == STOP_FULL)
+	if (chg->full)
 		return vbat > s2mpw03c_snap_cv(snap) - S2MPW03C_RECHG_DROP_UV ?
 		       STOP_FULL : STOP_NONE;
 
@@ -347,8 +361,7 @@ static enum s2mpw03c_stop s2mpw03c_check(struct s2mpw03_charger *chg, const u8 *
 		if (s2mpw03c_expired(chg->chg_since, chg->chg_time_s))
 			return STOP_SW_TIMER;
 
-		if ((SNAP(snap, S2MPW03C_REG_STATUS1) & STATUS1_TOP_OFF) &&
-		    (SNAP(snap, S2MPW03C_REG_STATUS3) & STATUS3_CV_OK)) {
+		if (s2mpw03c_topoff(snap)) {
 			if (!chg->topoff)
 				chg->topoff_since = jiffies;
 			chg->topoff = true;
@@ -368,7 +381,9 @@ static void s2mpw03c_set_stop(struct s2mpw03_charger *chg, enum s2mpw03c_stop st
 	dev_info(chg->dev, "charging: %s%s\n",
 		 stop ? "stop, " : "no reason to stop any more",
 		 stop ? s2mpw03c_stop_name[stop] : "");
-	if (chg->stop == STOP_FULL && stop == STOP_NONE)
+	if (stop == STOP_FULL)
+		chg->full = true;
+	else if (stop == STOP_NONE && chg->full)
 		s2mpw03c_new_charge(chg, S2MPW03C_RECHG_TIME_S);
 	chg->stop = stop;
 	chg->stop_since = jiffies;
@@ -379,11 +394,14 @@ static void s2mpw03c_pause(struct s2mpw03_charger *chg)
 {
 	int ret = s2mpw03c_set(chg, S2MPW03C_REG_CTRL1, CTRL1_EN_CHG, 0);
 
-	if (!ret)
+	if (!ret) {
+		if (!chg->paused)
+			chg->paused_since = jiffies;
 		chg->paused = !chg->dry_run;
-	else
+	} else {
 		dev_crit_ratelimited(chg->dev, "CANNOT STOP CHARGING (%d), remove the charger\n",
 				     ret);
+	}
 }
 
 /*
@@ -421,7 +439,10 @@ static void s2mpw03c_supervise(struct s2mpw03_charger *chg, const u8 *snap)
 
 	if (!(SNAP(snap, S2MPW03C_REG_CTRL1) & CTRL1_EN_CHG) &&
 	    (chg->paused || enable)) {
-		if (!chg->paused)
+		if (chg->paused)
+			/* the timer counts the time spent charging */
+			chg->chg_since += jiffies - chg->paused_since;
+		else
 			s2mpw03c_new_charge(chg, S2MPW03C_CHG_TIME_S);
 		if (s2mpw03c_set(chg, S2MPW03C_REG_CTRL1, CTRL1_EN_CHG, CTRL1_EN_CHG)) {
 			s2mpw03c_set_stop(chg, STOP_VERIFY);
@@ -441,9 +462,7 @@ static void s2mpw03c_eval(struct s2mpw03_charger *chg, const u8 *snap, bool inpu
 
 	if (!input)
 		chg->status = POWER_SUPPLY_STATUS_DISCHARGING;
-	else if (chg->stop == STOP_FULL || (s1 & STATUS1_CHG_DONE) ||
-		 ((s1 & STATUS1_TOP_OFF) &&
-		  (SNAP(snap, S2MPW03C_REG_STATUS3) & STATUS3_CV_OK)))
+	else if (chg->stop == STOP_FULL || s2mpw03c_topoff(snap))
 		chg->status = POWER_SUPPLY_STATUS_FULL;
 	else if (en && (s1 & STATUS1_CIN2BAT))
 		chg->status = POWER_SUPPLY_STATUS_CHARGING;
