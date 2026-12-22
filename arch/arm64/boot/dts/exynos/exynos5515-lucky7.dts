@@ -328,30 +328,26 @@
 
 &serial_1 {
 	/*
-	 * Run the baud clock from the 26 MHz oscillator: exact 1 Mbaud
-	 * (UBRDIV 0 + UFRACVAL 10), max ~1.6 Mbaud. For 3 Mbaud pick
-	 * the PERI IP PLL as parent and raise max-speed below.
+	 * Run the baud clock from the PERI IP PLL: 199.875 MHz, like the
+	 * vendor kernel (200 MHz). The 26 MHz oscillator is too slow:
+	 * from 1 Mbaud on UBRDIV would be 0 and the UART receives garbage.
 	 */
 	assigned-clocks = <&cmu_peri CLK_MOUT_PERI_USI00_USI>,
 			  <&cmu_peri CLK_DOUT_PERI_USI00_USI>;
-	assigned-clock-parents = <&oscclk>, <0>;
-	assigned-clock-rates = <0>, <26000000>;
+	assigned-clock-parents = <&cmu_peri CLK_MOUT_PLL_PERI_IP_USER>, <0>;
+	assigned-clock-rates = <0>, <200000000>;
 
 	status = "okay";
 
 	/*
-	 * Broadcom BT of the BCM43012 combo, mainline hci_bcm (serdev).
-	 * The UART is certain (vendor exynos_tty BLUETOOTH_UART_PORT_LINE 1
-	 * and bcm43xx.c BT_UPORT 1 = uart1 = 0x100d0000), the three GPIOs
-	 * are NOT: they live in the stock dtbo ("samsung,bcm43xx" node,
-	 * gpios = <BT_EN>, <BT_WAKE>, <BT_HOST_WAKE>).
-	 * TODO live-dt: replace the guessed GPIOs below with the values
-	 * printed by bcmdhd-lucky7/tools/from-live-dt.py, then set
-	 * status = "okay". Disabled until then so a wrong guess cannot
-	 * drive some unrelated pin.
+	 * BCM43013A0 (Bluetooth part of the BCM43012 combo), GPIOs from the
+	 * "samsung,bcm43xx" node of the stock dtbo. Needs the patch RAM file
+	 * bcm43013A0.hcd of the stock firmware as brcm/BCM.hcd.
 	 */
 	bluetooth {
 		compatible = "brcm,bcm43430a1-bt";
+		pinctrl-names = "default";
+		pinctrl-0 = <&bt_host_wake &bt_en &bt_wake>;
 		shutdown-gpios = <&gpg5 1 GPIO_ACTIVE_HIGH>;		/* stock BT_EN */
 		device-wakeup-gpios = <&gpg2 1 GPIO_ACTIVE_HIGH>;	/* stock BT_WAKE */
 		interrupt-parent = <&gpa1>;
@@ -359,7 +355,7 @@
 		interrupt-names = "host-wakeup";
 		/* used if the chip only has its default address: 02:4C:37:42:54:01 */
 		local-bd-address = [01 54 42 37 4c 02];
-		max-speed = <1000000>;
+		max-speed = <3000000>;
 		status = "okay";
 	};
 };
