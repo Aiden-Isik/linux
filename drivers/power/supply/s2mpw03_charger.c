@@ -48,6 +48,9 @@
  * Never written: watchdog, top-off timer, manual reset, input voltage
  * regulation, top-off current, IN2BAT, ship mode, OTP and trim registers.
  *
+ * charge_behaviour is readable only while the driver is able to stop charging.
+ * It writes EN_CHG once when it is loaded, with the value it has, to find out.
+ *
  * With read_only=1 in the s2mpw03-acpm module, manage=1 is a dry run: the
  * core logs and refuses the writes. With chg_switch=1 there, EN_CHG alone can
  * be written. Voltage and current then stay as the bootloader left them, and
@@ -600,8 +603,12 @@ static bool s2mpw03c_update(struct s2mpw03_charger *chg)
 	}
 	chg->read_failed = false;
 
-	input = (SNAP(snap, S2MPW03C_REG_STATUS1) & STATUS1_ACOK) &&
-		!(pmic_sts1 & S2MPW03_STATUS1_ACOKB);
+	/*
+	 * It is not known if ACOK stays on without EN_CHG. In a pause trust the
+	 * PMIC alone, or the pause would end itself and nothing would resume.
+	 */
+	input = !(pmic_sts1 & S2MPW03_STATUS1_ACOKB) &&
+		(chg->paused || (SNAP(snap, S2MPW03C_REG_STATUS1) & STATUS1_ACOK));
 
 	if (input != old_input) {
 		s2mpw03c_new_charge(chg, S2MPW03C_CHG_TIME_S);
@@ -686,6 +693,9 @@ static int s2mpw03c_get_property(struct power_supply *psy,
 	}
 
 	guard(mutex)(&chg->lock);
+	/* the wireless receiver driver relies on this: readable = supervised */
+	if (psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR && (!manage || chg->dry_run))
+		return -ENODATA;
 	if (psp == POWER_SUPPLY_PROP_TEMP) {
 		if (!chg->temp_ok)
 			return -ENODATA;
@@ -835,6 +845,14 @@ static int s2mpw03c_probe(struct platform_device *pdev)
 	dev_info(dev, "regs 10: %*ph\n", 8, snap + 8);
 	dev_info(dev, "mode: %s, caps %u uV %u uA\n",
 		 manage ? "MANAGE" : "monitor only", chg->cv_cap_uv, chg->cc_cap_ua);
+
+	/* Is writing allowed? Find out now, not when charging has to stop. */
+	if (manage) {
+		ret = s2mpw03c_set(chg, S2MPW03C_REG_CTRL1, CTRL1_EN_CHG,
+				   chg->boot_en_chg ? CTRL1_EN_CHG : 0);
+		if (ret)
+			return dev_err_probe(dev, ret, "charging cannot be controlled\n");
+	}
 
 	if (!chg->temp_chan)
 		dev_warn(dev, "no battery temperature sensor%s\n",
