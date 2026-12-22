@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Samsung Galaxy Watch FE (lucky7): thermistors of battery, application
+ * processor and "blk" on the ADC of the SoC.
+ *
+ * Channels and tables from the stock DTBO of the SM-R861 (sb-adc/batt_temp
+ * and sec_thermistor@0, @1). The tables count in raw ADC values, therefore
+ * the ADC must not get a vdd-supply here: the driver would then report
+ * millivolts.
+ */
+
+/ {
+	batt_therm: battery-thermistor {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&adc 1>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-strict;
+		temperature-lookup-table =
+			<(-20000) 3324>,
+			<(-10000) 2853>,
+			<0 2365>,
+			<10000 1871>,
+			<20000 1425>,
+			<30000 1039>,
+			<40000 732>,
+			<50000 530>,
+			<60000 383>,
+			<70000 290>,
+			<80000 199>,
+			<90000 133>,
+			<100000 88>,
+			<110000 50>,
+			<120000 30>;
+	};
+
+	ap_therm: ap-thermistor {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&adc 0>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-strict;
+		temperature-lookup-table =
+			<(-40000) 4004>,
+			<(-30000) 3917>,
+			<(-20000) 3664>,
+			<(-10000) 3416>,
+			<0 3050>,
+			<10000 2633>,
+			<20000 2143>,
+			<30000 1735>,
+			<35000 1495>,
+			<40000 1289>,
+			<45000 1104>,
+			<50000 929>,
+			<60000 682>,
+			<70000 519>,
+			<80000 358>,
+			<90000 245>,
+			<100000 172>,
+			<110000 111>,
+			<120000 66>;
+	};
+
+	blk_therm: blk-thermistor {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&adc 6>;
+		io-channel-names = "sensor-channel";
+		temperature-lookup-strict;
+		temperature-lookup-table =
+			<(-40000) 4000>,
+			<(-30000) 3799>,
+			<(-20000) 3686>,
+			<(-10000) 3422>,
+			<0 3056>,
+			<10000 2644>,
+			<20000 2153>,
+			<30000 1757>,
+			<35000 1515>,
+			<40000 1310>,
+			<45000 1123>,
+			<50000 946>,
+			<60000 691>,
+			<70000 519>,
+			<80000 373>,
+			<90000 245>,
+			<100000 172>,
+			<110000 111>,
+			<120000 66>;
+	};
+
+	thermal-zones {
+		battery-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&batt_therm>;
+		};
+
+		ap-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&ap_therm>;
+		};
+
+		blk-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&blk_therm>;
+		};
+	};
+};
+
+&adc {
+	status = "okay";
+};
+
+&{/firmware/power-management/pmic/charger} {
+	io-channels = <&batt_therm>;
+	io-channel-names = "battery-temp";
+};

@@ -382,6 +382,16 @@
 				      "peri";
 		};
 
+		adc: adc@12b40000 {
+			compatible = "samsung,exynos5515-adc";
+			reg = <0x12b40000 0x100>;
+			interrupts = <GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&cmu_cmgp CLK_GOUT_CMGP_ADC_PCLK_S0>;
+			clock-names = "adc";
+			#io-channel-cells = <1>;
+			status = "disabled";
+		};
+
 		cmu_top: clock-controller@15410000 {
 			compatible = "samsung,exynos5515-cmu-top";
 			reg = <0x15410000 0x10000>;

@@ -8,6 +8,7 @@
 /dts-v1/;
 #include "exynos5515.dtsi"
 #include "exynos5515-lucky7-pmic.dtsi"
+#include "exynos5515-lucky7-thermal.dtsi"
 #include "exynos5515-lucky7-display.dtsi"
 
 / {
