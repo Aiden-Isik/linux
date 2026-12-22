@@ -67,6 +67,15 @@
 	};
 };
 
+&pinctrl_alive {
+	/* the line has no pull on stock, the controller drives it */
+	tsp_int: tsp-int-pins {
+		samsung,pins = "gpa0-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+	};
+};
+
 &hsi2c_3 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&hsi2c3_gpio_bus>;
@@ -78,12 +87,14 @@
 	compatible = "hideep,ist207w";
 	interrupts = <1 IRQ_TYPE_LEVEL_LOW>;		/* gpa0-1 */
 	/* Samsung's driver drives the line high to run the controller */
-	reset-gpios = <&gpg4 0 GPIO_ACTIVE_LOW>;	/* TODO live-dt */
+	reset-gpios = <&gpg4 0 GPIO_ACTIVE_LOW>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&tsp_int>;
 	hideep,bezel;
 	/*
-	 * vdd-supply/vid-supply: "tsp_avdd_ldo"/"tsp_io_ldo" of the S2MPW03,
-	 * on from the bootloader (stock sets sec,regulator_boot_on).
-	 * TODO PMIC: add once the regulator driver exists.
+	 * vdd-supply: LDO25 of the S2MPW03, 3.3 V (stock tsp_avdd_ldo-supply,
+	 * regulator-boot-on). There is no separate I/O supply on lucky7.
+	 * TODO: add it once the regulators may be written.
 	 */
 };
 
