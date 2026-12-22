@@ -1119,6 +1119,21 @@ static void handle_debug_work_func(struct work_struct *work)
 	mutex_unlock(&chub_err_mutex);
 }
 
+/*
+ * The hub looks for its sensors when the framework starts. Each I2C error
+ * writes about 30 lines, more than the ring holds until the next interrupt.
+ */
+static void chub_drain_probe_log(struct contexthub_ipc_info *chub)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(3000);
+
+	while (time_before(jiffies, end) &&
+	       atomic_read(&chub->chub_status) == CHUB_ST_RUN) {
+		contexthub_log_active_work(chub);
+		usleep_range(5000, 6000);
+	}
+}
+
 static ssize_t chub_poweron(struct device *dev,
 			    struct device_attribute *attr,
 			    const char *buf, size_t count)
@@ -1130,8 +1145,10 @@ static ssize_t chub_poweron(struct device *dev,
 	if (atomic_read(&chub->chub_status) != CHUB_ST_RUN)
 		ret = contexthub_poweron(chub);
 #ifdef CONFIG_SENSORS_SSP
-	if (!ret && contexthub_sensors_wanted())
+	if (!ret && contexthub_sensors_wanted()) {
 		ssp_platform_start_refrsh_task(chub->ssp_data);
+		chub_drain_probe_log(chub);
+	}
 #endif
 
 	return ret < 0 && ret != -EAGAIN ? ret : count;
