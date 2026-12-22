@@ -641,7 +641,7 @@ static const struct exynos_cpuclk_chip exynos_clkcpu_chips[] = {
 };
 
 /* helper function to register a CPU clock */
-static int __init exynos_register_cpu_clock(struct samsung_clk_provider *ctx,
+static int exynos_register_cpu_clock(struct samsung_clk_provider *ctx,
 				const struct samsung_cpu_clock *clk_data)
 {
 	const struct clk_hw *parent, *alt_parent;
@@ -717,7 +717,7 @@ free_cpuclk:
 	return ret;
 }
 
-void __init samsung_clk_register_cpu(struct samsung_clk_provider *ctx,
+void samsung_clk_register_cpu(struct samsung_clk_provider *ctx,
 		const struct samsung_cpu_clock *list, unsigned int nr_clk)
 {
 	unsigned int idx;

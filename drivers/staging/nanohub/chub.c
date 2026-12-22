@@ -53,37 +53,12 @@
 #include "ssp_platform.h"
 #endif
 
+/*
+ * Stock compares the RTC of the AP with the one of the CHUB and sets the
+ * latter. Here both would be the RTC of the PMIC, there is nothing to do.
+ */
 void contexthub_check_time(void)
 {
-	/* stock: CONFIG_RTC_SYSTOHC_DEVICE / CONFIG_RTC_HCTOSYS_DEVICE */
-	struct rtc_device *chub_rtc = rtc_class_open("rtc0");
-	struct rtc_device *ap_rtc = rtc_class_open("rtc0");
-	struct rtc_time chub_tm, ap_tm;
-	time64_t chub_t, ap_t;
-
-	if (!chub_rtc || !ap_rtc) {
-		/* no RTC driver yet (S2MPW03) */
-		if (chub_rtc)
-			rtc_class_close(chub_rtc);
-		if (ap_rtc)
-			rtc_class_close(ap_rtc);
-		return;
-	}
-
-	rtc_read_time(ap_rtc, &chub_tm);
-	rtc_read_time(chub_rtc, &ap_tm);
-
-	chub_t = rtc_tm_sub(&chub_tm, &ap_tm);
-
-	if (chub_t) {
-		nanohub_info("nanohub %s: diff_time: %llu\n", __func__, chub_t);
-		rtc_set_time(chub_rtc, &ap_tm);
-	};
-
-	chub_t = rtc_tm_to_time64(&chub_tm);
-	ap_t = rtc_tm_to_time64(&ap_tm);
-	rtc_class_close(chub_rtc);
-	rtc_class_close(ap_rtc);
 }
 
 static irqreturn_t contexthub_irq_handler(int irq, void *data)
@@ -163,8 +138,15 @@ static irqreturn_t contexthub_irq_handler(int irq, void *data)
 
 	if (status) {
 		ret = cipc_irqhandler(CIPC_USER_CHUB2AP, status);
-		if (ret)
+		if (ret) {
+			/*
+			 * cipc_irqhandler() leaves the status bits set then and the
+			 * line is level triggered: without a hub reset right after
+			 * it the interrupt would never end.
+			 */
+			ipc_hw_clear_all_int_pend_reg(chub->mailbox, rcv_mb_id);
 			contexthub_handle_debug(chub, CHUB_ERR_ISR);
+		}
 	}
 #ifdef CONFIG_SENSORS_SSP
 	ssp_set_wakeup_by_me(chub->ssp_data, false);
@@ -266,13 +248,16 @@ static int contexthub_dt_init(struct platform_device *pdev,
 	}
 	nanohub_dev_info(dev, "%s: chub irq mailbox %d\n", __func__, chub->irq_mailbox);
 
-	/* request irq handler */
+	/*
+	 * request irq handler; both interrupts are enabled in
+	 * contexthub_poweron(), the handlers need the ipc
+	 */
 #ifdef CONFIG_SENSORS_SSP
 	ret = devm_request_threaded_irq(dev, chub->irq_mailbox, NULL, contexthub_irq_handler,
-							 IRQF_ONESHOT, dev_name(dev), chub);
+							 IRQF_ONESHOT | IRQF_NO_AUTOEN, dev_name(dev), chub);
 #else
 	ret = devm_request_irq(dev, chub->irq_mailbox, contexthub_irq_handler,
-			       IRQ_TYPE_LEVEL_HIGH, dev_name(dev), chub);
+			       IRQF_NO_AUTOEN, dev_name(dev), chub);
 #endif
 
 	if (ret) {
@@ -287,13 +272,13 @@ static int contexthub_dt_init(struct platform_device *pdev,
 	if (chub->irq_wdt > 0) {
 		/* request irq handler */
 		ret = devm_request_irq(dev, chub->irq_wdt, contexthub_irq_wdt_handler,
-					IRQ_TYPE_LEVEL_HIGH, dev_name(dev), chub);
+					IRQF_NO_AUTOEN, dev_name(dev), chub);
 		if (ret) {
 			nanohub_dev_err(dev, "failed to request wdt irq:%d, ret:%d\n",
 				chub->irq_wdt, ret);
 			return ret;
 		}
-		chub->irq_wdt_disabled = 0;
+		chub->irq_wdt_disabled = 1;
 	} else {
 		nanohub_dev_info(dev, "don't use wdt irq:%d\n", chub->irq_wdt);
 	}
@@ -531,59 +516,6 @@ static int lpd_notifier_chub(struct notifier_block *nb,
 }
 #endif
 
-typedef struct s {
-	const char *name;
-	phys_addr_t addr;
-	void *va;
-} SFRs;
-
-SFRs sfrs[] = {
-		{"CMGP_OUT", 0x12861aa0, 0},
-		{"MUX_CLK_CMGP_USI3", 0x12b0102c, 0},
-		{"DIV_CLK_CMGP_USI3", 0x12b01834, 0},
-		{"GPM11_CON", 0x12b30160, 0},
-		{"GPM11_DAT", 0x12b30164, 0},
-		{"GPM11_PUD", 0x12b30168, 0},
-		{"GPM11_DRV", 0x12b3016c, 0},
-		{"GPM12_CON", 0x12b30180, 0},
-		{"GPM12_DAT", 0x12b30184, 0},
-		{"GPM12_PUD", 0x12b30188, 0},
-		{"GPM12_DRV", 0x12b3018c, 0},
-		{"GPM13_CON", 0x12b301a0, 0},
-		{"GPM13_DAT", 0x12b301a4, 0},
-		{"GPM13_PUD", 0x12b301a8, 0},
-		{"GPM13_DRV", 0x12b301ac, 0},
-		{"GPM14_CON", 0x12b301c0, 0},
-		{"GPM14_DAT", 0x12b301c4, 0},
-		{"GPM14_PUD", 0x12b301c8, 0},
-		{"GPM14_DRV", 0x12b301cc, 0},
-		{"GPM15_CON", 0x12b301e0, 0},
-		{"GPM15_DAT", 0x12b301e4, 0},
-		{"GPM15_PUD", 0x12b301e8, 0},
-		{"GPM15_DRV", 0x12b301ec, 0},
-};
-
-static int contexthub_panic_handler(struct notifier_block *nb,
-				    unsigned long action, void *data)
-{
-	int i;
-	struct contexthub_ipc_info *chub = container_of(nb, struct contexthub_ipc_info, panic_nb);
-
-	if (atomic_read(&chub->chub_status) == CHUB_ST_NO_POWER)
-		return NOTIFY_OK;
-
-	for (i = 0; i < ARRAY_SIZE(sfrs) ; i++) {
-		if (sfrs[i].va)
-			nanohub_info("%s: %s 0x%x\n", __func__,
-					sfrs[i].name, readl_relaxed(sfrs[i].va));
-		else
-			nanohub_err("%s: %s va null!\n", __func__, sfrs[i].name);
-	}
-
-	chub_dbg_dump_ram(CHUB_ERR_KERNEL_PANIC);
-	return NOTIFY_OK;
-}
-
 #if IS_ENABLED(CONFIG_EXYNOS_SYSTEM_EVENT)
 static int contexthub_sysevent_shutdown(const struct sysevent_desc *desc, bool force_stop)
 {
@@ -781,6 +713,15 @@ int contexthub_notifier_register(struct contexthub_notifier_block *nb)
 }
 EXPORT_SYMBOL(contexthub_notifier_register);
 
+static void contexthub_notifier_unregister(struct contexthub_notifier_block *nb)
+{
+	int i;
+
+	for (i = 0; i < IPC_OWN_MAX; i++)
+		if (cipc_noti[i].nb == nb)
+			cipc_noti[i].nb = NULL;
+}
+
 static int contexthub_ipc_probe(struct platform_device *pdev)
 {
 	struct contexthub_ipc_info *chub;
@@ -820,11 +761,8 @@ static int contexthub_ipc_probe(struct platform_device *pdev)
 	if (ret)
 		goto err;
 
-	ret = contexthub_blk_poweron(chub);
-	if (ret) {
-		nanohub_dev_err(&pdev->dev, "%s block poweron failed\n", __func__);
-		goto err;
-	}
+	/* read only: how the bootloader left the CHUB. Power on: contexthub_poweron() */
+	chub_pmucal_report();
 
 	spin_lock_init(&chub->logout_lock);
 	atomic_set(&chub->chub_status, CHUB_ST_NO_POWER);
@@ -839,9 +777,10 @@ static int contexthub_ipc_probe(struct platform_device *pdev)
 	chub->itmon_nb.priority = INT_MAX;
 	itmon_notifier_chain_register(&chub->itmon_nb);
 #endif
-	/* panic notifier */
-	chub->panic_nb.notifier_call = contexthub_panic_handler;
-	atomic_notifier_chain_register(&panic_notifier_list, &chub->panic_nb);
+	/*
+	 * No panic notifier: stock reads CMGP and CHUB registers there for the
+	 * ramdump, which can hang the bus and keep the watch from restarting.
+	 */
 
 	/* chub power & reset notifier */
 	chub->chub_cipc_nb.subsystem = "CHUB";
@@ -894,10 +833,6 @@ static int contexthub_ipc_probe(struct platform_device *pdev)
 		goto err;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(sfrs) ; i++) {
-		sfrs[i].va = ioremap(sfrs[i].addr, 0x4);
-	}
-
 	nanohub_dev_info(&pdev->dev, "%s is done. ret:%d, sensor_drv:%s\n",
 			__func__, ret, chub->data ? "on" : "off");
 	return 0;
@@ -914,10 +849,15 @@ static void contexthub_ipc_remove(struct platform_device *pdev)
 {
 	struct contexthub_ipc_info *chub = platform_get_drvdata(pdev);
 
-	chub_wake_lock_destroy(chub->ws_reset);
+	contexthub_bootup_exit(chub);
+	chub_dbg_exit(chub);
 #ifdef CONFIG_SENSORS_SSP
 	ssp_device_remove(chub->ssp_data);
 #endif
+	contexthub_log_exit(chub);
+	chub_wake_lock_destroy(chub->ws_reset);
+	contexthub_notifier_unregister(&chub->chub_cipc_nb);
+	platform_set_drvdata(pdev, NULL);
 }
 
 static int contexthub_alive_noirq(struct contexthub_ipc_info *ipc)
@@ -1110,6 +1050,7 @@ static void __exit contexthub_cleanup(void)
 	nanohub_cleanup();
 #endif
 	platform_driver_unregister(&samsung_contexthub_ipc_driver);
+	chub_dbg_put_memory();
 }
 
 module_init(contexthub_init);

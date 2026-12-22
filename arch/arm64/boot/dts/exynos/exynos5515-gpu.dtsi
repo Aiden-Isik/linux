@@ -32,9 +32,19 @@
 			      "bus";
 		power-domains = <&pd_g3d>;
 
-		/* the user mux resets to OSCCLK when the domain powers up */
-		assigned-clocks = <&cmu_g3d CLK_MOUT_G3D_BUS_USER>;
-		assigned-clock-parents = <&cmu_top CLK_DOUT_CMU_G3D_BUS>;
+		/*
+		 * PLL_SHARED0 / 3 / 3 = 178 MHz, the lowest operating point of
+		 * the stock kernel, which needs the lowest voltage. The user
+		 * mux resets to OSCCLK when the domain powers up; it comes
+		 * last, so the GPU never sees another rate.
+		 */
+		assigned-clocks = <&cmu_top CLK_MOUT_CMU_G3D_BUS>,
+				  <&cmu_top CLK_DOUT_CMU_G3D_BUS>,
+				  <&cmu_g3d CLK_MOUT_G3D_BUS_USER>;
+		assigned-clock-parents = <&cmu_top CLK_DOUT_SHARED0_DIV3>,
+					 <0>,
+					 <&cmu_top CLK_DOUT_CMU_G3D_BUS>;
+		assigned-clock-rates = <0>, <178000000>, <0>;
 	};
 
 	gpu: gpu@14100000 {
@@ -47,9 +57,9 @@
 		clocks = <&cmu_g3d CLK_GOUT_G3D_CLK>;
 		power-domains = <&pd_g3d>;
 		/*
-		 * No operating points: the G3D clock and VDD_G3D are DVFS'd by
-		 * ACPM firmware on the stock kernel (ACPM_DVFS_G3D, 178..667
-		 * MHz); here the GPU runs at the rate the bootloader left.
+		 * No operating points: on the stock kernel the ACPM firmware
+		 * sets clock and voltage (ACPM_DVFS_G3D, 178..667 MHz). Here
+		 * the clock stays at the rate assigned to cmu_g3d.
 		 */
 		status = "disabled";
 	};

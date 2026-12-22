@@ -163,6 +163,14 @@ static unsigned int sifs = 1;
 module_param(sifs, uint, 0644);
 MODULE_PARM_DESC(sifs, "SIFS used for playback: 0 = through the MIXP mixer, 1-3 = direct (default 1)");
 
+static bool check;
+module_param(check, bool, 0444);
+MODULE_PARM_DESC(check, "Bring-up: log power state, ABOX and SysMMU registers and stop; writes no register (see also tzpc_restore)");
+
+static bool aud_request;
+module_param(aud_request, bool, 0444);
+MODULE_PARM_DESC(aud_request, "Ask the APM firmware to power the audio domain. Not needed while the display is on, same domain (default off)");
+
 static bool tzpc_restore = true;
 module_param(tzpc_restore, bool, 0444);
 MODULE_PARM_DESC(tzpc_restore, "Ask EL3 to restore the DPU/AUD TZPC setup at power-on (default on)");
@@ -179,7 +187,10 @@ static unsigned int poll_us;
 module_param(poll_us, uint, 0644);
 MODULE_PARM_DESC(poll_us, "Position poll interval in us (0 = quarter of a period)");
 
-/* gate clocks kept enabled while the driver is bound */
+/*
+ * Gate clocks kept enabled while the driver is bound, all optional: the block
+ * uses automatic clock gating, and its bus clock is shared with the display.
+ */
 static const char * const abox_gate_clks[] = {
 	"aclk", "aclk_irq", "cnt", "uaif0", "bclk_gate", "mclk_gate",
 };
@@ -253,14 +264,15 @@ static void abox_tzpc_restore(struct abox_lite *abox)
 	if (!tzpc_restore)
 		return;
 
-	/* TODO live-dt: value of "need_smc" of pd-aud in the stock DT */
+	/* "need_smc" of pd-aud in the stock device tree */
 	if (of_property_read_u32(abox->dev->of_node, "samsung,tzpc-smc-addr",
 				 &addr))
 		return;
 
 	arm_smccc_smc(SMC_CMD_PREPARE_PD_ONOFF, EXYNOS_WAKEUP_PD_DOWN, addr,
 		      RUNTIME_PM_TZPC_GROUP, 0, 0, 0, 0, &res);
-	dev_info(abox->dev, "TZPC restore smc(%#x): %#lx\n", addr, res.a0);
+	dev_info(abox->dev, "TZPC restore smc(%#x): %#lx%s\n", addr, res.a0,
+		 res.a0 ? " (failed)" : "");
 }
 
 static int abox_power_on(struct abox_lite *abox)
@@ -271,11 +283,24 @@ static int abox_power_on(struct abox_lite *abox)
 	u32 val;
 	int ret;
 
+	of_property_read_u32_array(dev->of_node, "samsung,pmu-pad-ret",
+				   pad_ret, ARRAY_SIZE(pad_ret));
+
+	regmap_read(abox->pmu, PMU_DPU_STATUS, &val);
+	dev_info(dev, "power domain DPU/AUD %s (%#x)\n",
+		 val & PMU_DPU_STATUS_ON ? "on" : "OFF", val);
+	regmap_read(abox->pmu, PMU_SPARE_CTRL, &val);
+	dev_info(dev, "PMU SPARE_CTRL %#x, APM AUD_STATUS %#x\n", val,
+		 abox->aud_status ? readl(abox->aud_status) : 0);
+	regmap_read(abox->pmu, pad_ret[0], &val);
+	dev_info(dev, "PMU pad retention %#x: %#x\n", pad_ret[0], val);
+
 	/*
 	 * ABOX sits in the DPU power domain. The APM firmware keeps that
 	 * domain up for audio once this request bit is set (pmucal aud_on).
+	 * While the display is on the domain is up anyway.
 	 */
-	if (abox->pmu) {
+	if (aud_request && !check) {
 		regmap_update_bits(abox->pmu, PMU_SPARE_CTRL,
 				   PMU_SPARE_CTRL_AUD_ON, PMU_SPARE_CTRL_AUD_ON);
 
@@ -286,22 +311,22 @@ static int abox_power_on(struct abox_lite *abox)
 				dev_warn(dev, "APM did not ack AUD on (%#x)\n",
 					 val);
 		}
-
-		ret = regmap_read_poll_timeout(abox->pmu, PMU_DPU_STATUS, val,
-					       val & PMU_DPU_STATUS_ON, 100,
-					       100000);
-		if (ret)
-			dev_warn(dev, "DPU/AUD power domain is off (%#x)\n",
-				 val);
-
-		/* release the retention of the audio pads (I2S, MCLK) */
-		of_property_read_u32_array(dev->of_node, "samsung,pmu-pad-ret",
-					   pad_ret, ARRAY_SIZE(pad_ret));
-		regmap_update_bits(abox->pmu, pad_ret[0], pad_ret[1],
-				   pad_ret[1]);
 	}
 
+	/* without power the first register access would hang the bus */
+	ret = regmap_read_poll_timeout(abox->pmu, PMU_DPU_STATUS, val,
+				       val & PMU_DPU_STATUS_ON, 100, 100000);
+	if (ret)
+		return dev_err_probe(dev, -ENODEV,
+				     "DPU/AUD power domain is off (%#x)\n", val);
+
 	abox_tzpc_restore(abox);
+
+	if (check)
+		return 0;
+
+	/* release the retention of the audio pads (I2S, MCLK) */
+	regmap_update_bits(abox->pmu, pad_ret[0], pad_ret[1], pad_ret[1]);
 
 	ret = clk_bulk_prepare_enable(ARRAY_SIZE(abox->clks), abox->clks);
 	if (ret)
@@ -343,8 +368,15 @@ static void abox_setup_clocks(struct abox_lite *abox)
 		if (ret)
 			dev_warn(dev, "audif mux: %d\n", ret);
 	}
-	if (div) {
-		ret = clk_set_rate(div, audif_rate);
+	if (div && src && clk_get_rate(src)) {
+		/*
+		 * The divider never goes above the requested rate, and the PLL
+		 * may be a few Hz off: ask for what the wanted divisor gives.
+		 */
+		unsigned long rate = clk_get_rate(src);
+		unsigned long n = DIV_ROUND_CLOSEST(rate, audif_rate);
+
+		ret = clk_set_rate(div, DIV_ROUND_UP(rate, n ?: 1));
 		if (ret)
 			dev_warn(dev, "audif rate: %d\n", ret);
 	}
@@ -390,7 +422,7 @@ static void abox_check_sysmmu(struct abox_lite *abox, void __iomem *sysmmu)
 
 	if (ctrl & BIT(0)) {
 		dev_warn(abox->dev, "ABOX SysMMU is enabled, DMA will fault\n");
-		if (sysmmu_disable) {
+		if (sysmmu_disable && !check) {
 			writel(0, sysmmu + 0x0000);
 			dev_warn(abox->dev, "SysMMU ctrl now %#x\n",
 				 readl(sysmmu + 0x0000));
@@ -683,7 +715,11 @@ static int abox_dai_hw_params(struct snd_pcm_substream *substream,
 	ctrl1 |= FIELD_PREP(UAIF_CTRL1_SLOT_MAX, channels - 1);
 	ctrl1 |= FIELD_PREP(UAIF_CTRL1_FORMAT, format);
 
-	if ((fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) == SND_SOC_DAIFMT_BC_FC)
+	/*
+	 * The core turns the clock role around for the CPU side: BP_FP here is
+	 * CBC_CFC (codec is the consumer) in the DAI link.
+	 */
+	if ((fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) == SND_SOC_DAIFMT_BP_FP)
 		ctrl0 |= UAIF_CTRL0_MODE_PROVIDER;	/* ABOX drives BCLK/LRCK */
 	ctrl0 |= UAIF_CTRL0_DATA_MODE;
 
@@ -941,6 +977,20 @@ static const struct debugfs_reg32 abox_debug_regs[] = {
 	{ "WDMA0_STATUS", ABOX_WDMA_BASE(0) + DMA_STATUS },
 };
 
+/* the version first: if the block refuses access, the log ends there */
+static void abox_dump(struct abox_lite *abox)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(abox_debug_regs); i++) {
+		if (!i)
+			dev_info(abox->dev, "reading the first ABOX register\n");
+		dev_info(abox->dev, "%-16s %04lx: %08x\n", abox_debug_regs[i].name,
+			 abox_debug_regs[i].offset,
+			 abox_readl(abox, abox_debug_regs[i].offset));
+	}
+}
+
 static void abox_debugfs_init(struct abox_lite *abox)
 {
 	abox->regset.regs = abox_debug_regs;
@@ -989,11 +1039,8 @@ static int abox_probe(struct platform_device *pdev)
 
 	abox->pmu = syscon_regmap_lookup_by_phandle(dev->of_node,
 						    "samsung,pmu-syscon");
-	if (IS_ERR(abox->pmu)) {
-		dev_warn(dev, "no PMU syscon, not touching AUD power: %ld\n",
-			 PTR_ERR(abox->pmu));
-		abox->pmu = NULL;
-	}
+	if (IS_ERR(abox->pmu))
+		return dev_err_probe(dev, PTR_ERR(abox->pmu), "no PMU syscon\n");
 
 	for (i = 0; i < ARRAY_SIZE(abox->clks); i++)
 		abox->clks[i].id = abox_gate_clks[i];
@@ -1016,12 +1063,18 @@ static int abox_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "no 32 bit DMA\n");
 
-	abox_setup_clocks(abox);
-
 	ret = abox_power_on(abox);
 	if (ret)
 		return ret;
 
+	if (check) {
+		abox_dump(abox);
+		abox_check_sysmmu(abox, sysmmu);
+		dev_info(dev, "check=1: no register written, not binding\n");
+		return -ENODEV;
+	}
+
+	abox_setup_clocks(abox);
 	abox_hw_init(abox);
 	abox_check_sysmmu(abox, sysmmu);
 
@@ -1037,7 +1090,7 @@ static int abox_probe(struct platform_device *pdev)
 	}
 
 	abox->fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
-		    SND_SOC_DAIFMT_BC_FC;
+		    SND_SOC_DAIFMT_BP_FP;
 
 	abox_debugfs_init(abox);
 

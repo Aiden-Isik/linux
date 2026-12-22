@@ -465,7 +465,7 @@ static struct device_attribute *ecg_attrs[] = {
 
 void initialize_pps960_ecg_factorytest(struct ssp_data *data)
 {
-	sensors_register(data->hrm_ecg_device, data, ecg_attrs,
+	data->hrm_ecg_device = sensors_register(data->hrm_ecg_device, data, ecg_attrs,
 		"ecg_sensor");
 	pr_err("[SSP]: %s\n", __func__);
 }

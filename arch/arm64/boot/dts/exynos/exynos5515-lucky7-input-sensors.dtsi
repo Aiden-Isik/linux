@@ -65,6 +65,13 @@
 		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
 		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
 	};
+
+	/* never driven by the stock kernel: input with pull-down */
+	motor_en_idle: motor-en-idle-pins {
+		samsung,pins = "gpg1-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
 };
 
 &pinctrl_alive {
@@ -119,10 +126,18 @@
 	haptics@c {
 		compatible = "hideep,ist207w-haptics";
 		reg = <0x0c>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&motor_en_idle>;
 		hideep,motor-type = "LRA";
 		hideep,loop-type = "open";
 		hideep,frequency-dhz = <2100>;
 		hideep,strength = <0x4c>;
-		/* vdd-supply: LDO20 of the S2MPW03 (regulators are read-only for now) */
+		hideep,adc-sampling-time = <0x86>;
+		hideep,regs-init = <0x30 0x7f 0x31 0x70 0x32 0x64 0x33 0x60
+				    0x34 0x50 0x35 0x40 0x36 0x30 0x37 0x20
+				    0x38 0x18 0x39 0x10 0x3a 0x7f 0x3b 0x70
+				    0x3c 0x64 0x3d 0x60 0x3e 0x50 0x3f 0x40
+				    0x40 0x30 0x41 0x20 0x42 0x18 0x43 0x10>;
+		/* vdd-supply: LDO20 of the S2MPW03, 3.0 V (regulators are read-only for now) */
 	};
 };

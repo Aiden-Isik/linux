@@ -14,7 +14,25 @@
  * (APM firmware) PMIC interface instead of Samsung's acpm_mfd API, the
  * device is a platform device instead of an i2c client on the fake
  * "acpm-mfd-bus", and the ABOX MCLK hook became a clock.
+ *
+ * The codec is a part of the PMIC that also holds the charger and the supply
+ * of the whole system, so every register write goes through one function
+ * with these rules:
+ *   read_only=1   (default) no write is sent. Each one is logged with its
+ *                 value and refused with -EPERM. The interrupt registers are
+ *                 not read either, reading clears them.
+ *   read_only=0   only the codec block (type 0x03, registers of Samsung's
+ *                 driver) and these bits of the PMIC block (type 0x01):
+ *                   0x45 [7:6]  LDO26, supply of the codec
+ *                   0x25 [7:6]  BST2, supply of the speaker amplifier, only
+ *                               with allow_bst2=1
+ *                   0xa8 [7:6]  microphone bias, only with allow_dmic_bias=1
+ *                 Anything else is refused. Charger and fuel gauge are other
+ *                 blocks (0x04, 0x05) and cannot be reached from here.
+ * The value found before the first write to a register is kept and written
+ * back when the driver is removed.
  */
+#include <linux/cleanup.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
@@ -42,6 +60,46 @@
 
 /* S2MPW03 PMIC regulator control registers: bits [7:6] = 0b11 means "on" */
 #define S2MPW03_REG_ENABLE_MASK		0xc0
+#define S2MPW03_BST2CTRL		0x25	/* [2:0]: 4.5 V + n * 0.1 V */
+#define S2MPW03_BST_VSEL_MASK		0x07
+#define S2MPW03_L26CTRL			0x45	/* [5:0]: 0.7 V + n * 25 mV */
+#define S2MPW03_LDO_VSEL_MASK		0x3f
+
+/* voltage ranges of the stock device tree: 1.6..1.95 V and 4.9..5.1 V */
+#define LDO26_VSEL_MIN			36
+#define LDO26_VSEL_MAX			50
+#define BST2_VSEL_MIN			4
+#define BST2_VSEL_MAX			6
+
+/* 0x51, 0x52: 0.5 dB per step, 0x54 = 0 dB, higher values are quieter */
+#define DVOL_0DB			0x54
+
+/* give up on the PMIC after this many failed transfers in a row */
+#define AUD9001X_MAX_ERRORS		3
+
+static bool read_only = true;
+module_param(read_only, bool, 0444);
+MODULE_PARM_DESC(read_only, "Refuse (and log) every PMIC and codec register write (default: 1)");
+
+static bool allow_bst2;
+module_param(allow_bst2, bool, 0444);
+MODULE_PARM_DESC(allow_bst2, "With read_only=0: switch PMIC BST2 (speaker amplifier supply) on while playing (default: 0)");
+
+static bool allow_dmic_bias;
+module_param(allow_dmic_bias, bool, 0444);
+MODULE_PARM_DESC(allow_dmic_bias, "With read_only=0: switch the microphone bias of the PMIC on while recording (default: 0)");
+
+static bool restore = true;
+module_param(restore, bool, 0444);
+MODULE_PARM_DESC(restore, "Write the original register values back when the driver is removed (default: 1)");
+
+static bool dump;
+module_param(dump, bool, 0444);
+MODULE_PARM_DESC(dump, "Read and log all codec registers and the three PMIC registers at probe (default: 0)");
+
+static unsigned int dac_vol = 0x90;
+module_param(dac_vol, uint, 0444);
+MODULE_PARM_DESC(dac_vol, "Initial DAC volume register, 0x54 = 0 dB, 0.5 dB quieter per step (default: 0x90, -30 dB)");
 
 static int aud9001x_disable(struct device *dev);
 static int aud9001x_enable(struct device *dev);
@@ -51,11 +109,40 @@ static inline void aud9001x_usleep(unsigned int u_sec)
 	usleep_range(u_sec, u_sec + 10);
 }
 
-static int aud9001x_pmic_read_reg(struct aud9001x_priv *aud9001x, u8 slave,
-				  u8 reg, u8 *dest)
+static bool aud9001x_writeable_register(struct device *dev, unsigned int reg);
+
+/* io_lock held. Count errors in a row, stop talking to a PMIC that is gone. */
+static int aud9001x_io_result(struct aud9001x_priv *aud9001x, int ret)
+{
+	if (!ret) {
+		aud9001x->errors = 0;
+		return 0;
+	}
+
+	if (++aud9001x->errors >= AUD9001X_MAX_ERRORS && !aud9001x->dead) {
+		aud9001x->dead = true;
+		dev_err(aud9001x->dev,
+			"%u failed transfers in a row (last: %d), giving up until the module is reloaded\n",
+			aud9001x->errors, ret);
+	}
+	return ret;
+}
+
+/* clear on read, like the interrupt registers of the other PMIC blocks */
+static bool aud9001x_precious_register(struct device *dev, unsigned int reg)
+{
+	return reg >= AUD9001X_01_IRQ1 && reg <= AUD9001X_04_IRQ4;
+}
+
+/* io_lock held */
+static int __aud9001x_pmic_read_reg(struct aud9001x_priv *aud9001x, u8 slave,
+				    u8 reg, u8 *dest)
 {
 	const struct acpm_pmic_ops *ops = &aud9001x->acpm->ops->pmic;
 	int ret;
+
+	if (aud9001x->dead)
+		return -EIO;
 
 	ret = ops->read_reg(aud9001x->acpm, aud9001x->acpm_chan_id, slave, reg,
 			    aud9001x->speedy_chan, dest);
@@ -64,39 +151,216 @@ static int aud9001x_pmic_read_reg(struct aud9001x_priv *aud9001x, u8 slave,
 				    "acpm read %#x:%#x failed: %d\n",
 				    slave, reg, ret);
 
-	return ret;
+	return aud9001x_io_result(aud9001x, ret);
 }
 
-static int aud9001x_pmic_write_reg(struct aud9001x_priv *aud9001x, u8 slave,
-				   u8 reg, u8 value)
+static int aud9001x_pmic_read_reg(struct aud9001x_priv *aud9001x, u8 slave,
+				  u8 reg, u8 *dest)
 {
-	const struct acpm_pmic_ops *ops = &aud9001x->acpm->ops->pmic;
+	if (read_only && slave == CODEC_ADDR &&
+	    aud9001x_precious_register(aud9001x->dev, reg)) {
+		dev_info(aud9001x->dev,
+			 "read-only: not read (clears on read): codec 0x%02x\n", reg);
+		return -EPERM;
+	}
+
+	guard(mutex)(&aud9001x->io_lock);
+	return __aud9001x_pmic_read_reg(aud9001x, slave, reg, dest);
+}
+
+/* The complete list of what this driver may ever write, see the top comment */
+static bool aud9001x_write_allowed(struct aud9001x_priv *aud9001x, u8 slave,
+				   u8 reg, u8 value, u8 mask)
+{
+	switch (slave) {
+	case CODEC_ADDR:
+		/* never louder than 0 dB, the speaker has no protection here */
+		if ((reg == AUD9001X_51_DVOLL || reg == AUD9001X_52_DVOLR) &&
+		    value < DVOL_0DB && !aud9001x->restoring)
+			return false;
+		return aud9001x_writeable_register(NULL, reg);
+	case PMIC_ADDR:
+		if (mask & ~S2MPW03_REG_ENABLE_MASK)
+			return false;
+		return reg == S2MPW03_L26CTRL ||
+		       (reg == S2MPW03_BST2CTRL && allow_bst2) ||
+		       (reg == PMIC_DMIC_BIAS_REG && allow_dmic_bias);
+	default:
+		return false;
+	}
+}
+
+/*
+ * io_lock held. Remember what the register was before our first write; no
+ * write without knowing the way back.
+ */
+static int aud9001x_save_reg(struct aud9001x_priv *aud9001x, u8 slave, u8 reg,
+			     u8 mask)
+{
+	struct aud9001x_saved *s;
+	unsigned int i;
+	u8 val;
 	int ret;
 
-	ret = ops->write_reg(aud9001x->acpm, aud9001x->acpm_chan_id, slave,
-			     reg, aud9001x->speedy_chan, value);
+	for (i = 0; i < aud9001x->nr_saved; i++) {
+		s = &aud9001x->saved[i];
+		if (s->slave == slave && s->reg == reg) {
+			s->mask |= mask;
+			return 0;
+		}
+	}
+	if (aud9001x->nr_saved == ARRAY_SIZE(aud9001x->saved))
+		return -ENOSPC;
+
+	ret = __aud9001x_pmic_read_reg(aud9001x, slave, reg, &val);
+	if (ret)
+		return ret;
+
+	aud9001x->saved[aud9001x->nr_saved++] = (struct aud9001x_saved) {
+		.slave = slave, .reg = reg, .mask = mask, .val = val,
+	};
+	dev_info(aud9001x->dev, "before first write: %s 0x%02x = 0x%02x\n",
+		 slave == CODEC_ADDR ? "codec" : "pmic", reg, val);
+	return 0;
+}
+
+/* The only function that writes. mask 0xff: the whole register. */
+static int aud9001x_pmic_update_reg(struct aud9001x_priv *aud9001x, u8 slave,
+				    u8 reg, u8 value, u8 mask)
+{
+	const struct acpm_pmic_ops *ops = &aud9001x->acpm->ops->pmic;
+	const char *name = slave == CODEC_ADDR ? "codec" : "pmic";
+	u8 old;
+	int ret;
+
+	if (!aud9001x_write_allowed(aud9001x, slave, reg, value, mask)) {
+		dev_warn(aud9001x->dev,
+			 "not allowed, not written: %s 0x%02x mask 0x%02x = 0x%02x\n",
+			 name, reg, mask, value);
+		return -EPERM;
+	}
+	if (read_only) {
+		dev_info(aud9001x->dev,
+			 "read-only: not written: %s 0x%02x mask 0x%02x = 0x%02x\n",
+			 name, reg, mask, value);
+		return -EPERM;
+	}
+
+	guard(mutex)(&aud9001x->io_lock);
+	if (aud9001x->dead)
+		return -EIO;
+
+	ret = aud9001x_save_reg(aud9001x, slave, reg, mask);
+	if (ret) {
+		dev_err(aud9001x->dev, "%s 0x%02x: old value unknown (%d), not written\n",
+			name, reg, ret);
+		return ret;
+	}
+
+	/* no write for a register that holds the value already */
+	ret = __aud9001x_pmic_read_reg(aud9001x, slave, reg, &old);
+	if (ret)
+		return ret;
+	if (!((old ^ value) & mask))
+		return 0;
+
+	dev_info(aud9001x->dev, "write %s 0x%02x mask 0x%02x = 0x%02x\n",
+		 name, reg, mask, value);
+	if (mask == 0xff)
+		ret = ops->write_reg(aud9001x->acpm, aud9001x->acpm_chan_id,
+				     slave, reg, aud9001x->speedy_chan, value);
+	else
+		ret = ops->update_reg(aud9001x->acpm, aud9001x->acpm_chan_id,
+				      slave, reg, aud9001x->speedy_chan, value,
+				      mask);
 	if (ret)
 		dev_err_ratelimited(aud9001x->dev,
 				    "acpm write %#x:%#x failed: %d\n",
 				    slave, reg, ret);
 
-	return ret;
+	return aud9001x_io_result(aud9001x, ret);
 }
 
-static int aud9001x_pmic_update_reg(struct aud9001x_priv *aud9001x, u8 slave,
-				    u8 reg, u8 value, u8 mask)
+/*
+ * Switch a PMIC supply on, but only if the voltage that is set there already
+ * is one of the stock range; the voltage itself is never written.
+ */
+static int aud9001x_supply_on(struct aud9001x_priv *aud9001x, u8 reg,
+			      u8 vsel_mask, u8 min, u8 max)
 {
-	const struct acpm_pmic_ops *ops = &aud9001x->acpm->ops->pmic;
+	u8 val;
 	int ret;
 
-	ret = ops->update_reg(aud9001x->acpm, aud9001x->acpm_chan_id, slave,
-			      reg, aud9001x->speedy_chan, value, mask);
+	ret = aud9001x_pmic_read_reg(aud9001x, PMIC_ADDR, reg, &val);
 	if (ret)
-		dev_err_ratelimited(aud9001x->dev,
-				    "acpm update %#x:%#x failed: %d\n",
-				    slave, reg, ret);
+		return ret;
+	if ((val & vsel_mask) < min || (val & vsel_mask) > max) {
+		dev_err(aud9001x->dev,
+			"pmic 0x%02x = 0x%02x: voltage outside of the stock range, not switched on\n",
+			reg, val);
+		return -ERANGE;
+	}
+	if ((val & S2MPW03_REG_ENABLE_MASK) == S2MPW03_REG_ENABLE_MASK) {
+		dev_dbg(aud9001x->dev, "pmic 0x%02x = 0x%02x: is on\n", reg, val);
+		return 0;
+	}
 
-	return ret;
+	return aud9001x_pmic_update_reg(aud9001x, PMIC_ADDR, reg,
+					S2MPW03_REG_ENABLE_MASK,
+					S2MPW03_REG_ENABLE_MASK);
+}
+
+/* put the enable bits back to what they were before aud9001x_supply_on() */
+static void aud9001x_supply_back(struct aud9001x_priv *aud9001x, u8 reg)
+{
+	unsigned int i;
+
+	for (i = 0; i < aud9001x->nr_saved; i++) {
+		struct aud9001x_saved *s = &aud9001x->saved[i];
+
+		if (s->slave == PMIC_ADDR && s->reg == reg) {
+			aud9001x_pmic_update_reg(aud9001x, PMIC_ADDR, reg,
+						 s->val & s->mask, s->mask);
+			return;
+		}
+	}
+}
+
+/* Undo: all registers back to the values before the first write, last first */
+static void aud9001x_restore_regs(void *data)
+{
+	struct aud9001x_priv *aud9001x = data;
+	unsigned int bad = 0, n = aud9001x->nr_saved;
+	int i;
+
+	if (!n)
+		return;
+	if (!restore) {
+		dev_warn(aud9001x->dev, "restore=0: %u registers stay changed\n", n);
+		return;
+	}
+
+	if (clk_prepare_enable(aud9001x->mclk))
+		dev_warn(aud9001x->dev, "no mclk while restoring\n");
+	aud9001x->restoring = true;
+	for (i = n - 1; i >= 0; i--) {
+		struct aud9001x_saved *s = &aud9001x->saved[i];
+		u8 val;
+
+		if (aud9001x_pmic_update_reg(aud9001x, s->slave, s->reg,
+					     s->val & s->mask, s->mask) ||
+		    aud9001x_pmic_read_reg(aud9001x, s->slave, s->reg, &val) ||
+		    ((val ^ s->val) & s->mask)) {
+			dev_err(aud9001x->dev, "%s 0x%02x NOT back at 0x%02x\n",
+				s->slave == CODEC_ADDR ? "codec" : "pmic",
+				s->reg, s->val);
+			bad++;
+		}
+	}
+	aud9001x->restoring = false;
+	clk_disable_unprepare(aud9001x->mclk);
+	dev_info(aud9001x->dev, "%u of %u registers are back at their old value\n",
+		 n - bad, n);
 }
 
 static int aud9001x_reg_hw_write(void *context, unsigned int reg,
@@ -104,8 +368,8 @@ static int aud9001x_reg_hw_write(void *context, unsigned int reg,
 {
 	struct aud9001x_priv *aud9001x = context;
 
-	return aud9001x_pmic_write_reg(aud9001x, CODEC_ADDR, (u8)reg,
-				       (u8)value);
+	return aud9001x_pmic_update_reg(aud9001x, CODEC_ADDR, (u8)reg,
+					(u8)value, 0xff);
 }
 
 static int aud9001x_reg_hw_read(void *context, unsigned int reg,
@@ -215,6 +479,7 @@ static const struct regmap_config aud9001x_regmap = {
 	.readable_reg = aud9001x_readable_register,
 	.writeable_reg = aud9001x_writeable_register,
 	.volatile_reg = aud9001x_volatile_register,
+	.precious_reg = aud9001x_precious_register,
 	.use_single_read = true,
 	.use_single_write = true,
 	.cache_type = REGCACHE_MAPLE,
@@ -535,6 +800,12 @@ static int spkdrv_ev(struct snd_soc_dapm_widget *w,
 			else
 				aud9001x->regulator_count2 = 1;
 			aud9001x_usleep(1000);
+		} else if (!aud9001x->vdd2) {
+			/* "vdd_codec" of the stock device tree is BST2 */
+			aud9001x_supply_on(aud9001x, S2MPW03_BST2CTRL,
+					   S2MPW03_BST_VSEL_MASK,
+					   BST2_VSEL_MIN, BST2_VSEL_MAX);
+			aud9001x_usleep(1000);
 		}
 		/* Boost Control Enable */
 		regmap_update_bits(aud9001x->regmap, AUD9001X_94_BST_CTL,
@@ -597,6 +868,8 @@ static int spkdrv_ev(struct snd_soc_dapm_widget *w,
 		if (aud9001x->vdd2 && aud9001x->regulator_count2 == 1) {
 			aud9001x->regulator_count2 = 0;
 			regulator_disable(aud9001x->vdd2);
+		} else if (!aud9001x->vdd2) {
+			aud9001x_supply_back(aud9001x, S2MPW03_BST2CTRL);
 		}
 		break;
 	}
@@ -657,6 +930,19 @@ static const DECLARE_TLV_DB_RANGE(aud9001x_ng_threshold_tlv,
 static const DECLARE_TLV_DB_RANGE(aud9001x_ng_lvl_tlv,
 	0x00, 0xE9, TLV_DB_SCALE_ITEM(0, 100, 0)
 );
+
+/* The register reaches +42 dB; nothing above 0 dB gets as far as the cache */
+static int aud9001x_dvol_put(struct snd_kcontrol *kcontrol,
+		struct snd_ctl_elem_value *ucontrol)
+{
+	long *value = ucontrol->value.integer.value;
+
+	if (value[0] > DA_DVOL_MAXNUM - DVOL_0DB ||
+	    value[1] > DA_DVOL_MAXNUM - DVOL_0DB)
+		return -EINVAL;
+
+	return snd_soc_put_volsw(kcontrol, ucontrol);
+}
 
 static int dmic_bias_get(struct snd_kcontrol *kcontrol,
 		struct snd_ctl_elem_value *ucontrol, u8 mask)
@@ -952,9 +1238,10 @@ static const struct snd_kcontrol_new aud9001x_snd_controls[] = {
 	/*
 	 * DAC(Rx) path control
 	 */
-	SOC_DOUBLE_R_TLV("DAC Gain", AUD9001X_51_DVOLL, AUD9001X_52_DVOLR,
+	SOC_DOUBLE_R_EXT_TLV("DAC Gain", AUD9001X_51_DVOLL, AUD9001X_52_DVOLR,
 			DA_DVOL_SHIFT,
-			DA_DVOL_MAXNUM, 1, aud9001x_dvol_adc_dac_tlv),
+			DA_DVOL_MAXNUM, 1, snd_soc_get_volsw, aud9001x_dvol_put,
+			aud9001x_dvol_adc_dac_tlv),
 
 	SOC_ENUM("MonoMix Mode", aud9001x_mono_mix_mode_enum),
 
@@ -1328,26 +1615,6 @@ static void aud9001x_parse_dt(struct aud9001x_priv *aud9001x)
 }
 
 /*
- * Without a regulator for a supply (the S2MPW03 regulator driver and its
- * DT nodes are not available yet), turn on the PMIC LDOs listed in
- * "samsung,pmic-force-on-regs" directly. TODO live-dt: wire
- * vdd_ldo26-supply / vdd_codec-supply instead.
- */
-static void aud9001x_force_supplies(struct aud9001x_priv *aud9001x)
-{
-	struct device_node *np = aud9001x->dev->of_node;
-	u32 reg;
-
-	if (aud9001x->vdd)
-		return;
-
-	of_property_for_each_u32(np, "samsung,pmic-force-on-regs", reg)
-		aud9001x_pmic_update_reg(aud9001x, PMIC_ADDR, reg,
-					 S2MPW03_REG_ENABLE_MASK,
-					 S2MPW03_REG_ENABLE_MASK);
-}
-
-/*
  * aud9001x_codec_initialize : To be called if f/w update fails
  *
  * In case the firmware is not present or corrupt, we should still be able to
@@ -1388,9 +1655,8 @@ static void aud9001x_register_initialize(void *context)
 
 	/* DMIC control setting */
 	regmap_write(aud9001x->regmap, AUD9001X_49_DMIC_CTR1, 0x46);
-	regmap_write(aud9001x->regmap, AUD9001X_4A_DMIC_CTR2, 0x20);
-	regmap_update_bits(aud9001x->regmap, AUD9001X_4A_DMIC_CTR2,
-			DMIC_OSR_MASK, aud9001x->dmic_osr << DMIC_OSR_SHIFT);
+	regmap_write(aud9001x->regmap, AUD9001X_4A_DMIC_CTR2,
+		     0x20 | aud9001x->dmic_osr << DMIC_OSR_SHIFT);
 
 	/* ADC digital volume setting */
 	regmap_write(aud9001x->regmap, AUD9001X_4B_AVOLL1_SUB, 0x54);
@@ -1408,8 +1674,8 @@ static void aud9001x_register_initialize(void *context)
 			MUTE_CH_SEL_MASK, MUTE_CH_SEL_L_AND_R << MUTE_CH_SEL_SHIFT);
 
 	/* DAC digital volume setting */
-	regmap_write(aud9001x->regmap, AUD9001X_51_DVOLL, 0x54);
-	regmap_write(aud9001x->regmap, AUD9001X_52_DVOLR, 0x54);
+	regmap_write(aud9001x->regmap, AUD9001X_51_DVOLL, dac_vol);
+	regmap_write(aud9001x->regmap, AUD9001X_52_DVOLR, dac_vol);
 
 	/* DAC, ADC digital mute */
 	regmap_write(aud9001x->regmap, AUD9001X_50_DAC1, 0x02);
@@ -1459,8 +1725,20 @@ static void aud9001x_regulators_enable(struct aud9001x_priv *aud9001x)
 {
 	int ret = 0;
 
+	/*
+	 * Without a regulator driver for the PMIC: switch LDO26 on here. It
+	 * stays on until the driver is removed.
+	 */
 	if (!aud9001x->vdd) {
-		aud9001x_force_supplies(aud9001x);
+		if (!aud9001x_supply_on(aud9001x, S2MPW03_L26CTRL,
+					S2MPW03_LDO_VSEL_MASK,
+					LDO26_VSEL_MIN, LDO26_VSEL_MAX)) {
+			aud9001x_usleep(1000);
+		} else if (!read_only && !aud9001x->dead) {
+			/* no codec write without its supply */
+			dev_err(aud9001x->dev, "no LDO26, giving up\n");
+			aud9001x->dead = true;
+		}
 		return;
 	}
 
@@ -1560,6 +1838,30 @@ static struct regulator *aud9001x_get_supply(struct device *dev,
 	return reg;
 }
 
+/* What the hardware holds before the driver does anything; reads only */
+static void aud9001x_dump(struct aud9001x_priv *aud9001x)
+{
+	static const u8 pmic[] = {
+		S2MPW03_L26CTRL, S2MPW03_BST2CTRL, PMIC_DMIC_BIAS_REG
+	};
+	unsigned int reg;
+	u8 val;
+
+	for (reg = 0; reg < ARRAY_SIZE(pmic); reg++)
+		if (!aud9001x_pmic_read_reg(aud9001x, PMIC_ADDR, pmic[reg], &val))
+			dev_info(aud9001x->dev, "dump pmic 0x%02x = 0x%02x\n",
+				 pmic[reg], val);
+
+	for (reg = 0; reg <= AUD9001X_MAX_REGISTER; reg++) {
+		if (!aud9001x_readable_register(aud9001x->dev, reg) ||
+		    aud9001x_precious_register(aud9001x->dev, reg))
+			continue;
+		if (!aud9001x_pmic_read_reg(aud9001x, CODEC_ADDR, reg, &val))
+			dev_info(aud9001x->dev, "dump codec 0x%02x = 0x%02x\n",
+				 reg, val);
+	}
+}
+
 static int aud9001x_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1585,6 +1887,15 @@ static int aud9001x_probe(struct platform_device *pdev)
 	/* Default DMIC Clk */
 	aud9001x->dmic_osr = OSR64;
 	mutex_init(&aud9001x->adc_mute_lock);
+	mutex_init(&aud9001x->io_lock);
+
+	if (dac_vol < DVOL_0DB || dac_vol > 0xff)
+		return dev_err_probe(dev, -EINVAL, "dac_vol: 0x54 to 0xff\n");
+
+	dev_info(dev, "mode: %s%s%s\n",
+		 read_only ? "READ-ONLY" : "WRITES ENABLED",
+		 !read_only && allow_bst2 ? ", BST2" : "",
+		 !read_only && allow_dmic_bias ? ", microphone bias" : "");
 
 	platform_set_drvdata(pdev, aud9001x);
 
@@ -1599,7 +1910,7 @@ static int aud9001x_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(aud9001x->acpm),
 				     "failed to get ACPM handle\n");
 
-	/* TODO live-dt: "acpm-ipc-channel" of the codec node in the stock DTBO */
+	/* "acpm-ipc-channel" of aud9001x@03 in the stock DTBO */
 	aud9001x->acpm_chan_id = 2;
 	of_property_read_u32(dev->of_node, "samsung,acpm-chan-id",
 			     &aud9001x->acpm_chan_id);
@@ -1625,6 +1936,14 @@ static int aud9001x_probe(struct platform_device *pdev)
 	if (IS_ERR(aud9001x->regmap))
 		return dev_err_probe(dev, PTR_ERR(aud9001x->regmap),
 				     "Failed to allocate regmap\n");
+
+	if (dump)
+		aud9001x_dump(aud9001x);
+
+	/* registered before the component, so it runs after its last write */
+	ret = devm_add_action(dev, aud9001x_restore_regs, aud9001x);
+	if (ret)
+		return ret;
 
 	/* initialize workqueue */
 	INIT_DELAYED_WORK(&aud9001x->adc_mute_work, aud9001x_adc_mute_work);
@@ -1654,41 +1973,27 @@ static int aud9001x_probe(struct platform_device *pdev)
 }
 
 /*
- * aud9001x_post_fw_update_success: To be called after f/w update
+ * Bring the registers up to date after the codec was suspended.
  *
- * The firmware may be enabling some of the path and power registers which are
- * used during path enablement. We need to keep the values of these registers
- * consistent so that the functionality of the codec driver doesn't change
- * because of the firmware.
+ * Samsung's driver reads all registers and writes all of them back here, also
+ * the ones it never changes (trimming values from the OTP among them), and a
+ * failed read would write a zero. Only registers in the cache are written
+ * here: those this driver has set or read before. Without a regulator the
+ * supply stays on, then this is needed only after a change while suspended.
  */
-
 static void aud9001x_regmap_sync(struct device *dev)
 {
 	struct aud9001x_priv *aud9001x = dev_get_drvdata(dev);
-	unsigned int *reg;
-	int i;
+	int ret;
 
-	reg = kcalloc(AUD9001X_MAX_REGISTER + 1, sizeof(*reg), GFP_KERNEL);
-	if (!reg)
+	if (read_only)
 		return;
 
-	/* Read from Cache */
-	for (i = 0; i < AUD9001X_REGCACHE_SYNC_END_REG; i++)
-		if (aud9001x_readable_register(dev, i) &&
-				(!aud9001x_volatile_register(dev, i)))
-			regmap_read(aud9001x->regmap, i, &reg[i]);
-
-	regcache_cache_bypass(aud9001x->regmap, true);
-
-	/* Update HW */
-	for (i = 0; i < AUD9001X_REGCACHE_SYNC_END_REG ; i++)
-		if (aud9001x_writeable_register(dev, i) &&
-				(!aud9001x_volatile_register(dev, i)))
-			regmap_write(aud9001x->regmap, i, reg[i]);
-
-	regcache_cache_bypass(aud9001x->regmap, false);
-
-	kfree(reg);
+	if (aud9001x->vdd)
+		regcache_mark_dirty(aud9001x->regmap);
+	ret = regcache_sync(aud9001x->regmap);
+	if (ret)
+		dev_err(dev, "register sync failed: %d\n", ret);
 }
 
 static void aud9001x_reg_restore(struct aud9001x_priv *aud9001x)

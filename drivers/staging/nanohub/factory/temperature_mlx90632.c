@@ -488,7 +488,7 @@ void initialize_mlx90632_temperature_factorytest(struct ssp_data *data)
 {
 	struct device *ret; 	//int ret;
 
-	ret = sensors_register(data->temperature_device, data, temperature_attrs,
+	ret = data->temperature_device = sensors_register(data->temperature_device, data, temperature_attrs,
 		"temperature_sensor");
 
 	pr_err("[SSP_TEMPERATURE] %s [0x%x] \n", __func__, ret);

@@ -132,7 +132,7 @@ static void initialize_variable(struct ssp_data *data)
 #endif
 
 	atomic64_set(&data->aSensorEnable, 0);
-	data->uSensorState = NORMAL_SENSOR_STATE_K;
+	data->uSensorState = 0;	/* until get_sensor_scanning_info() */
 
 	data->is_reset_started = false;
 	data->uResetCnt = UINT_MAX;
@@ -349,6 +349,27 @@ int ssp_regulator_ctrl(struct regulator *reg,
 
 
 #ifdef CONFIG_OF
+static struct regulator *ssp_get_hrm_supply(struct device *dev, const char *name)
+{
+	struct regulator *reg;
+	char prop[32];
+	int ret;
+
+	snprintf(prop, sizeof(prop), "%s-supply", name);
+	if (!of_property_present(dev->of_node, prop))
+		return NULL;
+
+	reg = devm_regulator_get(dev, name);
+	if (IS_ERR(reg)) {
+		dev_err(dev, "no regulator %s: %ld\n", name, PTR_ERR(reg));
+		return NULL;
+	}
+	ret = regulator_enable(reg);
+	if (ret)
+		dev_err(dev, "failed to enable %s: %d\n", name, ret);
+	return reg;
+}
+
 static int ssp_parse_dt(struct device *dev,
 	struct ssp_data *data)
 {
@@ -485,36 +506,20 @@ static int ssp_parse_dt(struct device *dev,
 	pr_err("[SSP] light-circle coord,x=%d,y=%d,z=%d", data->lightCircleBuf[0],
 				data->lightCircleBuf[1], data->lightCircleBuf[2]);
 
-	data->reg_hrm3p3v = devm_regulator_get(dev, "vdd_ldo21");
-	if (IS_ERR(data->reg_hrm3p3v)) {
-		pr_err("[SSP] could not get ldo21_reg, %ld\n", PTR_ERR(data->reg_hrm3p3v));
-		data->reg_hrm3p3v = 0;
-	} else {
-		errorno = regulator_enable(data->reg_hrm3p3v);
-		if (errorno) {
-			dev_err(dev, "Failed to enable reg_hrm3p3v regulators: %d\n", errorno);
-		}
-	}
-
-	data->reg_hrm1p8v = devm_regulator_get(dev, "vdd_ldo23");
-	if (IS_ERR(data->reg_hrm1p8v)) {
-		pr_err("[SSP] could not get ldo23_reg, %ld\n", PTR_ERR(data->reg_hrm1p8v));
-		data->reg_hrm1p8v = 0;
-	} else {
-		errorno = regulator_enable(data->reg_hrm1p8v);
-		if (errorno) {
-			dev_err(dev, "Failed to enable reg_hrm1p8v regulators: %d\n", errorno);
-		}
-	}
+	/*
+	 * Heart rate sensor supplies: stock finds LDO21 and LDO23 of the PMIC by
+	 * their names and switches them on. Here only if the device tree asks
+	 * for it with vdd_ldo21-supply and vdd_ldo23-supply.
+	 */
+	data->reg_hrm3p3v = ssp_get_hrm_supply(dev, "vdd_ldo21");
+	data->reg_hrm1p8v = ssp_get_hrm_supply(dev, "vdd_ldo23");
 
 #if !defined(SENSORS_SSP_HEART)
 	data->hrm_5v_onoff = of_get_named_gpio(np, "ssp,hrm_5v_onoff", 0);
-	if (!gpio_is_valid(data->hrm_5v_onoff)) {
-		pr_err("%s: of_get_named_gpio failed: hrm_5v_onoff %d\n", __func__,
-				data->hrm_5v_onoff);
-	} else {
+	if (!gpio_is_valid(data->hrm_5v_onoff))
+		pr_info("[SSP] no hrm_5v_onoff gpio (%d)\n", data->hrm_5v_onoff);
+	else
 		gpio_direction_output(data->hrm_5v_onoff, 1);
-	}
 #endif
 
 	return errorno;
@@ -622,6 +627,7 @@ static void initialize_wristup_booster(struct ssp_data *data)
 			__func__, ret);
 		goto reset_qos;
 	}
+	cpufreq_cpu_put(policy);
 	INIT_DELAYED_WORK(&data->wristup_boost_release_work, wristup_boost_release);
 	data->wristup_boost_initialized = true;
 
@@ -630,7 +636,6 @@ static void initialize_wristup_booster(struct ssp_data *data)
 	return;
 
 reset_qos:
-	freq_qos_remove_request(&data->cpu_cluster_qos);
 	data->wristup_boost_initialized = false;
 	return;
 }
@@ -638,6 +643,7 @@ reset_qos:
 static void remove_wristup_booster(struct ssp_data *data)
 {
 	if (data->wristup_boost_initialized) {
+		cancel_delayed_work_sync(&data->wristup_boost_release_work);
 		freq_qos_remove_request(&data->cpu_cluster_qos);
 		data->wristup_boost_initialized = false;
 	}
@@ -662,7 +668,9 @@ void power_on_task(struct work_struct *work)
 	ret = sensorhub_power_on(data);
 	pr_err("[SSP]: %s 1 (ret : %d)\n", __func__, ret);
 
-	if (ret == 0) {
+	if (ret == 0 && !contexthub_sensors_wanted()) {
+		disable_debug_timer(data);
+	} else if (ret == 0) {
 		queue_refresh_task(data, 0);
 		pr_err("[SSP]: %s 2\n", __func__);
 	} else {
@@ -787,16 +795,14 @@ int check_hrm_vendor(struct ssp_data *data, struct device *dev)
 		//gpio_direction_output(data->hrm_5v_onoff, 0);
 		//msleep(100);
 
-		pr_err("[SSP] %s: 3p3v(%d) 1p8v(%d)", __func__,
-			regulator_is_enabled(data->reg_hrm3p3v), regulator_is_enabled(data->reg_hrm1p8v));
-
-		if(!regulator_is_enabled(data->reg_hrm3p3v))
+		if (data->reg_hrm3p3v && !regulator_is_enabled(data->reg_hrm3p3v))
 			ssp_regulator_ctrl(data->reg_hrm3p3v, true, 0);
 
-		if(!regulator_is_enabled(data->reg_hrm1p8v))
+		if (data->reg_hrm1p8v && !regulator_is_enabled(data->reg_hrm1p8v))
 			ssp_regulator_ctrl(data->reg_hrm1p8v, true, 0);
 
-		gpio_direction_output(data->hrm_5v_onoff, 1);
+		if (gpio_is_valid(data->hrm_5v_onoff))
+			gpio_direction_output(data->hrm_5v_onoff, 1);
 		//msleep(100);
 		data->hrm_vendor = 0x55;
 	}
@@ -1009,9 +1015,9 @@ struct ssp_data *ssp_probe(struct device *dev)
 	enable_debug_timer(data);
 	schedule_delayed_work(&data->work_power_on, msecs_to_jiffies(3000));
 
+	mutex_init(&data->shutdown_lock);
 	data->bProbeIsDone = true;
 	iRet = 0;
-	mutex_init(&data->shutdown_lock);
 
 	goto exit;
 
@@ -1031,10 +1037,7 @@ err_create_lpm_motion:
 err_create_ts_diff_sync_workqueue:
 	destroy_workqueue(data->ts_sync_wq);
 err_create_ts_sync_workqueue:
-	device_destroy(data->ssp_mmap_class, MKDEV(MAJOR(data->ssp_mmap_dev_num), 0));
-	cdev_del(&(data->ssp_mmap_cdev));
-	class_destroy(data->ssp_mmap_class);
-	unregister_chrdev_region(data->ssp_mmap_dev_num, 1);
+	remove_chub_log_dump_nodes(data);
 err_create_chub_log_dump_node:
 	kvfree(data->chub_log_dump_buf);
 err_create_chub_log_dump_buffer:
@@ -1089,6 +1092,7 @@ void ssp_shutdown(struct ssp_data *data)
 	cancel_work_sync(&data->work_debug);
 	cancel_delayed_work_sync(&data->work_refresh);
 	destroy_workqueue(data->debug_wq);
+	destroy_workqueue(data->bigdata_wq);
 #ifdef CONFIG_SENSORS_SSP_VIB_NOTIFY
 	remove_motor_callback(data);
 #endif
@@ -1098,12 +1102,12 @@ void ssp_shutdown(struct ssp_data *data)
 	mutex_unlock(&data->shutdown_lock);
 
 	ssp_scontext_remove(data);
-	remove_sysfs(data);
-
 #ifdef CONFIG_SENSORS_SSP_INPUT_DEV
+	/* the symlinks are in the class that remove_sysfs() destroys */
 	remove_event_symlink(data);
 	remove_input_dev(data);
 #endif
+	remove_sysfs(data);
 	remove_indio_dev(data);
 	remove_chub_log_dump_node(data);
 

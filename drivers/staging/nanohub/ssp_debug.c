@@ -106,6 +106,11 @@ void reset_mcu(struct ssp_data *data, int reason)
 	int ret = 0;
 
 	nanohub_info("[SSP] %s reason(%u)", __func__, reason);
+	if (!contexthub_auto_reset() && reason == RESET_TYPE_KERNEL_NO_EVENT) {
+		nanohub_err("[SSP] no answer from the CHUB, not restarted (auto_reset=0)");
+		ssp_enable(data, false);
+		return;
+	}
 #ifdef CONFIG_SENSORS_SSP_AP_WAKEUP
 	ssp_enable_irq(data, 0);
 #endif

@@ -103,7 +103,15 @@ void ssp_platform_start_refrsh_task(void *ssp_data)
 {
 	struct ssp_data *data = ssp_data;
 
+	enable_debug_timer(data);
 	queue_refresh_task(data, 0);
+}
+
+void ssp_platform_cancel_power_on(void *ssp_data)
+{
+	struct ssp_data *data = ssp_data;
+
+	cancel_delayed_work_sync(&data->work_power_on);
 }
 
 enum {

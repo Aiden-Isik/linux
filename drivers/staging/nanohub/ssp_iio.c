@@ -22,15 +22,17 @@
  *   ssp-pressure  in_pressure_raw             in_pressure_scale (kPa)
  *   ssp-hrm       in_intensity_heartrate_raw  (beats per minute)
  *
- * Reading a *_raw attribute switches the sensor on in the hub (the value
- * read right after that is the last one known, possibly 0); a sensor nobody
- * read for ssp_iio_idle_ms is switched off again. The hub's scontext
+ * Reading a *_raw attribute switches the sensor on in the hub and waits up to
+ * 1.5 s for its first sample (not for the heart rate, which reads as the last
+ * one known, possibly 0); a sensor nobody read for ssp_iio_idle_ms is switched
+ * off again. The hub's scontext
  * (Samsung library) channel and the HAL file manager are not exposed; the
  * file manager reads calibration files directly instead (see below).
  */
 #include <linux/fs.h>
 #include <linux/iio/iio.h>
 #include <linux/iio/sysfs.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 
@@ -139,24 +141,30 @@ static const struct ssp_iio_desc ssp_iio_descs[] = {
 	  ARRAY_SIZE(ssp_hrm_channels), 1, 0 },
 };
 
-static void ssp_iio_set_enable(struct ssp_iio_priv *priv, bool on)
+static int ssp_iio_set_enable(struct ssp_iio_priv *priv, bool on)
 {
 	struct ssp_data *data = priv->data;
 	int type = priv->desc->type;
 	int ret;
 
+	/* the hub forgets everything when it is restarted */
+	if (priv->on && !(atomic64_read(&data->aSensorEnable) & BIT_ULL(type)))
+		priv->on = false;
 	if (priv->on == on)
-		return;
+		return 0;
 
+	if (on)
+		data->reportedData[type] = false;
 	ret = ssp_enable_sensor_type(data, type, on,
 				     (int64_t)ssp_iio_delay_ms * NSEC_PER_MSEC);
 	if (ret) {
 		dev_warn_ratelimited(&data->indio_devs[type]->dev,
 				     "failed to %s sensor %d: %d\n",
 				     on ? "enable" : "disable", type, ret);
-		return;
+		return ret;
 	}
 	priv->on = on;
+	return 0;
 }
 
 static void ssp_iio_idle_work(struct work_struct *work)
@@ -176,6 +184,7 @@ static int ssp_iio_read_raw(struct iio_dev *indio_dev,
 	struct ssp_data *data = priv->data;
 	const struct ssp_iio_desc *desc = priv->desc;
 	struct sensor_value *v = &data->buf[desc->type];
+	int ret;
 
 	switch (mask) {
 	case IIO_CHAN_INFO_SCALE:
@@ -189,10 +198,21 @@ static int ssp_iio_read_raw(struct iio_dev *indio_dev,
 	}
 
 	scoped_guard(mutex, &priv->lock) {
-		ssp_iio_set_enable(priv, true);
+		ret = ssp_iio_set_enable(priv, true);
+		if (ret)
+			return ret;
 		if (ssp_iio_idle_ms)
 			mod_delayed_work(system_wq, &priv->idle_work,
 					 msecs_to_jiffies(ssp_iio_idle_ms));
+	}
+
+	/* just switched on: wait for the first sample (heart rate needs longer) */
+	if (desc->type != HRM_LIB_SENSOR &&
+	    read_poll_timeout(READ_ONCE, ret, ret, 10000, 1500000, false,
+			      data->reportedData[desc->type])) {
+		guard(mutex)(&priv->lock);
+		ssp_iio_set_enable(priv, false);	/* the next read tries again */
+		return -ETIMEDOUT;
 	}
 
 	switch (desc->type) {

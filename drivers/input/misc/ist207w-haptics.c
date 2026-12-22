@@ -8,16 +8,22 @@
  * sysfs/HAL glue is replaced by an input device, which is what AsteroidOS'
  * ngfd (ffmemless plugin) drives.
  *
- * The haptic block appears to share the chip with the IST207W touch
- * controller: Samsung's touch driver calls a motor "reset handler" after it
- * resets the controller. This driver therefore re-checks its configuration
- * before each effect and re-initialises the block when it was lost.
+ * The haptic block probably shares the chip with the IST207W touch
+ * controller, whose driver may reset it. This driver therefore re-checks its
+ * configuration before each effect and re-initialises the block when it was
+ * lost.
+ *
+ * The chip drives the motor until it is told to stop, and no time limit of
+ * its own is known. So the driver never lets the motor run longer than
+ * max_pulse_ms, repeats a stop that failed, and stops the motor on errors,
+ * suspend, shutdown and removal.
  */
 
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -34,12 +40,14 @@
 #define IST_REG_STRENGTH		0x11
 #define IST_REG_ADC_SAMPLING_TIME	0x12
 #define IST_REG_MODE_13			0x13
-#define IST_REG_OVER_DRV		0x14
 #define IST_REG_SEARCH_DRV_RATIO3	0x1c
 #define IST_REG_DRV_FREQ_H		0x1f
 #define IST_REG_DRV_FREQ_L		0x20
 #define IST_REG_RESO_FREQ_H		0x21
 #define IST_REG_RESO_FREQ_L		0x22
+/* table written from the device tree (hideep,regs-init), and nothing else */
+#define IST_REG_TABLE_FIRST		0x30
+#define IST_REG_TABLE_LAST		0x43
 
 #define MODE_00_I2C_DRIVE		0x05
 #define MODE_00_STOP			0x00
@@ -55,14 +63,24 @@
 #define SOFT_DISABLE			0x00
 #define SOFT_ENABLE			0x01
 
-#define STRENGTH_MASK			0x7f
-#define OVER_DRV_SHIFT_EN		7
-
 #define IST_MOTOR_CLK			25000000
-/* defaults from Samsung's driver; the stock DT values are unknown */
-#define IST_DEFAULT_FREQ_DHZ		2050	/* 205.0 Hz, TODO live-dt */
-#define IST_DEFAULT_STRENGTH		0x56
+/* values of the stock device tree; its strength is also the upper limit */
+#define IST_DEFAULT_FREQ_DHZ		2100	/* 210.0 Hz */
+#define IST_MAX_STRENGTH		0x4c
 #define IST_DEFAULT_ADC_SAMPLING	0x86
+/* limits of Samsung's vibrator core */
+#define IST_MIN_FREQ_DHZ		1200
+#define IST_MAX_FREQ_DHZ		3500
+#define IST_MAX_PULSE_MS		10000
+
+#define IST_READY_TRIES_PROBE		300
+#define IST_READY_TRIES_PLAY		10
+#define IST_STOP_TRIES			5
+#define IST_STOP_RETRY_MS		100
+
+static unsigned int max_pulse_ms = IST_MAX_PULSE_MS;
+module_param(max_pulse_ms, uint, 0444);
+MODULE_PARM_DESC(max_pulse_ms, "Longest time the motor may run without a pause (1 to 10000 ms, default 10000)");
 
 struct ist207w_haptics {
 	struct i2c_client *client;
@@ -71,7 +89,8 @@ struct ist207w_haptics {
 	struct gpio_desc *en_gpio;
 	struct regulator *vdd;
 	struct work_struct work;
-	struct mutex lock;
+	struct delayed_work limit_work;	/* time limit, and repeated stop */
+	struct mutex lock;		/* protects the chip and the state below */
 
 	bool erm;
 	bool closed_loop;
@@ -80,12 +99,16 @@ struct ist207w_haptics {
 	u32 strength;
 	u32 adc_sampling;
 	u32 soft_en_delay_ms;
-	u32 overdrive_num;
 	u32 *init_regs;
 	int num_init_regs;
 
-	u16 level;		/* requested magnitude 0..0xffff */
-	bool running;
+	u16 level;		/* requested magnitude 0..0xffff, no lock */
+	bool gap;		/* a stop was requested since the last work, no lock */
+
+	bool running;		/* the motor runs, or may run */
+	bool stopping;		/* a stop failed and is being repeated */
+	bool expired;		/* time limit reached, wait for a stop request */
+	unsigned long deadline;
 	bool initialised;
 	bool suspended;
 };
@@ -97,9 +120,14 @@ static const struct regmap_config ist207w_regmap_config = {
 	.cache_type = REGCACHE_NONE,
 };
 
+static u32 ist207w_freq_reg(struct ist207w_haptics *h)
+{
+	return IST_MOTOR_CLK * 10 / (h->freq_dhz << 4);
+}
+
 static int ist207w_write_freq(struct ist207w_haptics *h)
 {
-	u32 freq_reg = (IST_MOTOR_CLK * 10ULL) / (h->freq_dhz << 4);
+	u32 freq_reg = ist207w_freq_reg(h);
 	int ret;
 
 	ret = regmap_write(h->regmap, IST_REG_DRV_FREQ_H, freq_reg >> 8);
@@ -111,20 +139,20 @@ static int ist207w_write_freq(struct ist207w_haptics *h)
 }
 
 /* ist207w_motor_platform_init() of Samsung's driver */
-static int ist207w_hw_init(struct ist207w_haptics *h)
+static int ist207w_hw_init(struct ist207w_haptics *h, int tries)
 {
 	struct device *dev = &h->client->dev;
-	unsigned int val;
+	unsigned int val = 0;
 	int i, ret;
 
 	/* the controller firmware signals readiness with a zero flag */
-	for (i = 0; i < 300; i++) {
+	for (i = 0; i < tries; i++) {
 		ret = regmap_read(h->regmap, IST_REG_COMM_FLAG, &val);
 		if (!ret && val == 0)
 			break;
 		usleep_range(10000, 11000);
 	}
-	if (i == 300) {
+	if (i == tries) {
 		dev_err(dev, "controller not ready (flag %#x, ret %d)\n", val, ret);
 		return ret ?: -ETIMEDOUT;
 	}
@@ -157,6 +185,8 @@ static int ist207w_hw_init(struct ist207w_haptics *h)
 	ret = ret ?: regmap_write(h->regmap, IST_REG_SOFT_EN, SOFT_DISABLE);
 	if (ret) {
 		dev_err(dev, "init failed: %d\n", ret);
+		regmap_write(h->regmap, IST_REG_AP_COMM_EN, 0x00);
+		regmap_write(h->regmap, IST_REG_SOFT_EN, SOFT_DISABLE);
 		return ret;
 	}
 
@@ -168,67 +198,123 @@ static int ist207w_hw_init(struct ist207w_haptics *h)
 /* the touch driver may have reset the shared chip: check and redo init */
 static int ist207w_ensure_init(struct ist207w_haptics *h)
 {
+	u32 freq_reg = ist207w_freq_reg(h);
 	unsigned int val;
 
 	if (h->initialised &&
 	    !regmap_read(h->regmap, IST_REG_ADC_SAMPLING_TIME, &val) &&
-	    val == h->adc_sampling)
+	    val == h->adc_sampling &&
+	    !regmap_read(h->regmap, IST_REG_DRV_FREQ_H, &val) &&
+	    val == freq_reg >> 8 &&
+	    !regmap_read(h->regmap, IST_REG_DRV_FREQ_L, &val) &&
+	    val == (freq_reg & 0xff))
 		return 0;
 
 	h->initialised = false;
 
-	return ist207w_hw_init(h);
+	return ist207w_hw_init(h, IST_READY_TRIES_PLAY);
 }
 
-static int ist207w_run(struct ist207w_haptics *h)
+/*
+ * Stops the motor. If the chip does not take the command, the motor counts as
+ * running and limit_work tries again until it does.
+ */
+static int ist207w_stop(struct ist207w_haptics *h)
 {
-	u8 strength = h->strength * h->level / 0xffff;
-	int ret;
+	int i, ret;
 
-	ret = regmap_write(h->regmap, IST_REG_SOFT_EN, SOFT_ENABLE);
-	if (ret)
+	if (!h->running)
+		return 0;
+
+	for (i = 0; i < IST_STOP_TRIES; i++) {
+		ret = regmap_write(h->regmap, IST_REG_MODE_00, MODE_00_STOP);
+		if (!ret)
+			break;
+		usleep_range(1000, 2000);
+	}
+	gpiod_set_value_cansleep(h->en_gpio, 0);
+	regmap_write(h->regmap, IST_REG_SOFT_EN, SOFT_DISABLE);
+
+	if (ret) {
+		dev_err_ratelimited(&h->client->dev,
+				    "failed to stop the motor: %d\n", ret);
+		h->stopping = true;
+		h->deadline = jiffies;
+		mod_delayed_work(system_highpri_wq, &h->limit_work,
+				 msecs_to_jiffies(IST_STOP_RETRY_MS));
 		return ret;
-	if (h->soft_en_delay_ms)
-		msleep(h->soft_en_delay_ms);
-
-	if (h->overdrive_num) {
-		ret = regmap_write(h->regmap, IST_REG_OVER_DRV,
-				   (1 << OVER_DRV_SHIFT_EN) |
-				   (h->overdrive_num & 0x7f));
-		if (ret)
-			return ret;
 	}
 
-	ret = regmap_write(h->regmap, IST_REG_STRENGTH, strength & STRENGTH_MASK);
-	if (ret)
-		return ret;
-
-	if (!h->running) {
-		gpiod_set_value_cansleep(h->en_gpio, 1);
-		ret = regmap_write(h->regmap, IST_REG_MODE_00, MODE_00_I2C_DRIVE);
-		if (ret)
-			return ret;
-		h->running = true;
-	}
+	h->running = false;
+	h->stopping = false;
+	cancel_delayed_work(&h->limit_work);
 
 	return 0;
 }
 
-static void ist207w_stop(struct ist207w_haptics *h)
+static int ist207w_run(struct ist207w_haptics *h, u16 level)
 {
-	if (!h->running)
+	u8 strength = h->strength * level / 0xffff;
+	int ret;
+
+	ret = regmap_write(h->regmap, IST_REG_SOFT_EN, SOFT_ENABLE);
+	if (ret)
+		goto err_stop;
+	if (h->soft_en_delay_ms)
+		msleep(h->soft_en_delay_ms);
+
+	ret = regmap_write(h->regmap, IST_REG_STRENGTH, strength);
+	if (ret)
+		goto err_stop;
+
+	if (!h->running) {
+		/* the limit counts from the start; a new level does not extend it */
+		h->running = true;
+		h->deadline = jiffies + msecs_to_jiffies(max_pulse_ms);
+		mod_delayed_work(system_highpri_wq, &h->limit_work,
+				 msecs_to_jiffies(max_pulse_ms));
+
+		gpiod_set_value_cansleep(h->en_gpio, 1);
+		ret = regmap_write(h->regmap, IST_REG_MODE_00, MODE_00_I2C_DRIVE);
+		if (ret)
+			goto err_stop;
+	}
+
+	return 0;
+
+err_stop:
+	/* the chip may have taken a command that was reported as failed */
+	h->running = true;
+	ist207w_stop(h);
+	return ret;
+}
+
+static void ist207w_limit_work(struct work_struct *work)
+{
+	struct ist207w_haptics *h = container_of(to_delayed_work(work),
+						 struct ist207w_haptics,
+						 limit_work);
+
+	guard(mutex)(&h->lock);
+
+	/* a new pulse may have started while this waited for the lock */
+	if (!h->running || time_before(jiffies, h->deadline))
 		return;
 
-	regmap_write(h->regmap, IST_REG_MODE_00, MODE_00_STOP);
-	gpiod_set_value_cansleep(h->en_gpio, 0);
-	regmap_write(h->regmap, IST_REG_SOFT_EN, SOFT_DISABLE);
-	h->running = false;
+	if (!h->stopping) {
+		dev_warn_ratelimited(&h->client->dev,
+				     "stopping the motor at the time limit\n");
+		h->expired = true;
+	}
+	ist207w_stop(h);
 }
 
 static void ist207w_work(struct work_struct *work)
 {
 	struct ist207w_haptics *h = container_of(work, struct ist207w_haptics,
 						 work);
+	bool gap;
+	u16 level;
 	int ret;
 
 	guard(mutex)(&h->lock);
@@ -236,18 +322,28 @@ static void ist207w_work(struct work_struct *work)
 	if (h->suspended)
 		return;
 
-	if (!h->level) {
-		ist207w_stop(h);
-		return;
+	gap = xchg(&h->gap, false);
+	level = READ_ONCE(h->level);
+	if (gap || !level)
+		h->expired = false;
+	if (gap || !level || h->stopping) {
+		if (ist207w_stop(h))
+			return;
 	}
+	if (!level || h->expired)
+		return;
 
 	if (!h->running) {
 		ret = ist207w_ensure_init(h);
 		if (ret)
 			return;
+		/* that can take a while: is the effect still wanted? */
+		level = READ_ONCE(h->level);
+		if (!level)
+			return;
 	}
 
-	ret = ist207w_run(h);
+	ret = ist207w_run(h, level);
 	if (ret)
 		dev_err_ratelimited(&h->client->dev, "failed to start: %d\n", ret);
 }
@@ -261,8 +357,10 @@ static int ist207w_play_effect(struct input_dev *dev, void *data,
 	if (!level)
 		level = effect->u.rumble.weak_magnitude;
 
-	h->level = level;
-	schedule_work(&h->work);
+	WRITE_ONCE(h->level, level);
+	if (!level)
+		WRITE_ONCE(h->gap, true);
+	queue_work(system_highpri_wq, &h->work);
 
 	return 0;
 }
@@ -273,59 +371,69 @@ static void ist207w_close(struct input_dev *dev)
 
 	cancel_work_sync(&h->work);
 	guard(mutex)(&h->lock);
-	h->level = 0;
+	WRITE_ONCE(h->level, 0);
+	h->expired = false;
 	ist207w_stop(h);
+}
+
+/* last stop: after this no work runs any more */
+static void ist207w_teardown(void *data)
+{
+	struct ist207w_haptics *h = data;
+
+	disable_work_sync(&h->work);
+	disable_delayed_work_sync(&h->limit_work);
+	guard(mutex)(&h->lock);
+	if (ist207w_stop(h))
+		dev_crit(&h->client->dev, "the motor may still be running\n");
 }
 
 static int ist207w_parse_props(struct ist207w_haptics *h)
 {
 	struct device *dev = &h->client->dev;
 	const char *s;
-	int n;
+	int i, n;
 
-	/* Samsung's property names are accepted too */
-	if (!device_property_read_string(dev, "hideep,motor-type", &s) ||
-	    !device_property_read_string(dev, "ist207w_motor,motor-type", &s))
+	if (!device_property_read_string(dev, "hideep,motor-type", &s))
 		h->erm = !strcmp(s, "ERM");
-
-	if (!device_property_read_string(dev, "hideep,loop-type", &s) ||
-	    !device_property_read_string(dev, "ist207w_motor,loop-type", &s))
+	if (!device_property_read_string(dev, "hideep,loop-type", &s))
 		h->closed_loop = !strcmp(s, "closed");
-
-	h->brake = device_property_read_bool(dev, "hideep,brake") ||
-		   device_property_read_bool(dev, "ist207w_motor,break-on");
+	h->brake = device_property_read_bool(dev, "hideep,brake");
 
 	h->freq_dhz = IST_DEFAULT_FREQ_DHZ;
-	if (device_property_read_u32(dev, "hideep,frequency-dhz", &h->freq_dhz))
-		device_property_read_u32(dev, "ist207w_motor,frequency", &h->freq_dhz);
-	if (!h->freq_dhz)
-		h->freq_dhz = IST_DEFAULT_FREQ_DHZ;
+	device_property_read_u32(dev, "hideep,frequency-dhz", &h->freq_dhz);
+	if (h->freq_dhz < IST_MIN_FREQ_DHZ || h->freq_dhz > IST_MAX_FREQ_DHZ)
+		return dev_err_probe(dev, -EINVAL, "bad frequency %u\n", h->freq_dhz);
 
-	h->strength = IST_DEFAULT_STRENGTH;
-	if (device_property_read_u32(dev, "hideep,strength", &h->strength))
-		device_property_read_u32(dev, "ist207w_motor,strength", &h->strength);
-	h->strength &= STRENGTH_MASK;
+	h->strength = IST_MAX_STRENGTH;
+	device_property_read_u32(dev, "hideep,strength", &h->strength);
+	if (h->strength > IST_MAX_STRENGTH) {
+		dev_warn(dev, "strength %#x limited to %#x\n", h->strength,
+			 IST_MAX_STRENGTH);
+		h->strength = IST_MAX_STRENGTH;
+	}
 
 	h->adc_sampling = IST_DEFAULT_ADC_SAMPLING;
-	if (device_property_read_u32(dev, "hideep,adc-sampling-time", &h->adc_sampling))
-		device_property_read_u32(dev, "ist207w_motor,adc-sampling-time",
-					 &h->adc_sampling);
+	device_property_read_u32(dev, "hideep,adc-sampling-time", &h->adc_sampling);
+	if (h->adc_sampling > 0xff)
+		return dev_err_probe(dev, -EINVAL, "bad ADC sampling time\n");
 
-	if (device_property_read_u32(dev, "hideep,soft-en-delay-ms", &h->soft_en_delay_ms))
-		device_property_read_u32(dev, "ist207w_motor,soft-en-delay-ms",
-					 &h->soft_en_delay_ms);
+	device_property_read_u32(dev, "hideep,soft-en-delay-ms", &h->soft_en_delay_ms);
+	if (h->soft_en_delay_ms > 100)
+		return dev_err_probe(dev, -EINVAL, "bad soft enable delay\n");
 
-	if (device_property_read_u32(dev, "hideep,overdrive-num", &h->overdrive_num))
-		device_property_read_u32(dev, "ist207w_motor,overdrive-num",
-					 &h->overdrive_num);
-
-	n = device_property_count_u32(dev, "ist207w_motor,regs-init");
-	if (n > 0 && !(n & 1)) {
+	n = device_property_count_u32(dev, "hideep,regs-init");
+	if (n > 0) {
 		h->init_regs = devm_kcalloc(dev, n, sizeof(u32), GFP_KERNEL);
 		if (!h->init_regs)
 			return -ENOMEM;
-		device_property_read_u32_array(dev, "ist207w_motor,regs-init",
+		device_property_read_u32_array(dev, "hideep,regs-init",
 					       h->init_regs, n);
+		for (i = 0; i < n; i += 2)
+			if ((n & 1) || h->init_regs[i] < IST_REG_TABLE_FIRST ||
+			    h->init_regs[i] > IST_REG_TABLE_LAST ||
+			    h->init_regs[i + 1] > 0x7f)
+				return dev_err_probe(dev, -EINVAL, "bad regs-init\n");
 		h->num_init_regs = n / 2;
 	}
 
@@ -355,6 +463,8 @@ static int ist207w_probe(struct i2c_client *client)
 	h->client = client;
 	mutex_init(&h->lock);
 	INIT_WORK(&h->work, ist207w_work);
+	INIT_DELAYED_WORK(&h->limit_work, ist207w_limit_work);
+	max_pulse_ms = clamp(max_pulse_ms, 1U, IST_MAX_PULSE_MS);
 	i2c_set_clientdata(client, h);
 
 	error = ist207w_parse_props(h);
@@ -379,6 +489,7 @@ static int ist207w_probe(struct i2c_client *client)
 			return error;
 	}
 
+	/* the stock device tree has a pin called motor_en, but does not drive it */
 	h->en_gpio = devm_gpiod_get_optional(dev, "enable", GPIOD_OUT_LOW);
 	if (IS_ERR(h->en_gpio))
 		return dev_err_probe(dev, PTR_ERR(h->en_gpio), "enable gpio\n");
@@ -390,7 +501,25 @@ static int ist207w_probe(struct i2c_client *client)
 				     client->addr);
 	dev_info(dev, "ADC sampling time register %#x\n", val);
 
-	error = ist207w_hw_init(h);
+	/* runs before vdd goes off and after the input device is gone */
+	error = devm_add_action_or_reset(dev, ist207w_teardown, h);
+	if (error)
+		return error;
+
+	/* left running by whoever used the chip before? */
+	error = regmap_read(h->regmap, IST_REG_MODE_00, &val);
+	if (error)
+		return dev_err_probe(dev, error, "mode register\n");
+	if (val != MODE_00_STOP) {
+		dev_warn(dev, "mode register %#x, stopping the motor\n", val);
+		guard(mutex)(&h->lock);
+		h->running = true;
+		error = ist207w_stop(h);
+		if (error)
+			return error;
+	}
+
+	error = ist207w_hw_init(h, IST_READY_TRIES_PROBE);
 	if (error)
 		return dev_err_probe(dev, error, "hardware init failed\n");
 
@@ -415,25 +544,22 @@ static int ist207w_probe(struct i2c_client *client)
 	return 0;
 }
 
-static void ist207w_remove(struct i2c_client *client)
+static void ist207w_shutdown(struct i2c_client *client)
 {
-	struct ist207w_haptics *h = i2c_get_clientdata(client);
-
-	cancel_work_sync(&h->work);
-	guard(mutex)(&h->lock);
-	ist207w_stop(h);
+	ist207w_teardown(i2c_get_clientdata(client));
 }
 
 static int ist207w_suspend(struct device *dev)
 {
 	struct ist207w_haptics *h = dev_get_drvdata(dev);
+	int ret;
 
 	cancel_work_sync(&h->work);
 	guard(mutex)(&h->lock);
-	h->suspended = true;
-	ist207w_stop(h);
+	ret = ist207w_stop(h);
+	h->suspended = !ret;
 
-	return 0;
+	return ret;
 }
 
 static int ist207w_resume(struct device *dev)
@@ -469,7 +595,7 @@ static struct i2c_driver ist207w_haptics_driver = {
 	},
 	.id_table = ist207w_id,
 	.probe = ist207w_probe,
-	.remove = ist207w_remove,
+	.shutdown = ist207w_shutdown,
 };
 module_i2c_driver(ist207w_haptics_driver);
 
