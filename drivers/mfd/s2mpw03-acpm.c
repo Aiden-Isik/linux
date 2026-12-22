@@ -41,6 +41,7 @@
 #include <linux/regmap.h>
 #include <linux/string.h>
 
+#include <linux/jiffies.h>
 #define ACPM_ADDR_BITS		8
 #define ACPM_MAX_BULK_DATA	8
 
@@ -59,6 +60,8 @@ module_param(fg_monout, bool, 0444);
 MODULE_PARM_DESC(fg_monout,
 		 "With read_only=1, still allow the fuel gauge monitor select 0x19[3:0] (default: 0)");
 
+/* with writes enabled something may depend on us: try again this often */
+#define S2MPW03_RETRY_S			10
 static bool dump_regs = true;
 module_param(dump_regs, bool, 0444);
 MODULE_PARM_DESC(dump_regs, "Log PMIC registers at probe (bring-up aid)");
@@ -89,19 +92,30 @@ struct s2mpw03_dev {
 /* ACPM regmap bus (same scheme as drivers/mfd/sec-acpm.c)                 */
 /* ---------------------------------------------------------------------- */
 
-/* bus_lock held. Count errors in a row, stop talking to a PMIC that is gone. */
+/*
+ * bus_lock held. Count errors in a row, stop talking to a PMIC that is gone.
+ * For good in read-only mode. With writes enabled the charger may be
+ * supervised, and leaving it alone for ever is worse than a retry.
+ */
 static int s2mpw03_bus_result(struct s2mpw03_dev *s2m, int ret)
 {
 	if (!ret) {
 		s2m->errors = 0;
 		return 0;
+	unsigned long retry_at;		/* ... until then, if writes are enabled */
 	}
 
-	if (++s2m->errors >= S2MPW03_MAX_ERRORS) {
+	if (!s2m->dead && ++s2m->errors >= S2MPW03_MAX_ERRORS) {
 		s2m->dead = true;
-		dev_err(s2m->dev,
-			"%u failed transfers in a row (last: %d), giving up until the module is reloaded\n",
-			s2m->errors, ret);
+		s2m->retry_at = jiffies + S2MPW03_RETRY_S * HZ;
+		if (read_only)
+			dev_err(s2m->dev,
+				"%u failed transfers in a row (last: %d), giving up until the module is reloaded\n",
+				s2m->errors, ret);
+		else
+			dev_err(s2m->dev,
+				"%u failed transfers in a row (last: %d), one try every %u s from now on\n",
+				s2m->errors, ret, S2MPW03_RETRY_S);
 	}
 	return ret;
 }
@@ -110,6 +124,9 @@ static int s2mpw03_bus_result(struct s2mpw03_dev *s2m, int ret)
  * The INT registers (0x00-0x03 of the PMIC and charger blocks, 0x02 of the
  * gauge) are clear on read, so reading them changes the PMIC state.
  */
+		if (s2m->dead)
+			dev_info(s2m->dev, "the PMIC answers again\n");
+		s2m->dead = false;
 static bool s2mpw03_is_int_reg(u8 type, unsigned int reg)
 {
 	switch (type) {
@@ -121,6 +138,17 @@ static bool s2mpw03_is_int_reg(u8 type, unsigned int reg)
 	default:
 		return false;
 	}
+}
+
+/* bus_lock held. False if this transfer may go out. */
+static bool s2mpw03_bus_dead(struct s2mpw03_dev *s2m)
+{
+	if (!s2m->dead)
+		return false;
+	if (read_only || time_before(jiffies, s2m->retry_at))
+		return true;
+	s2m->retry_at = jiffies + S2MPW03_RETRY_S * HZ;
+	return false;
 }
 
 static bool s2mpw03_range_has_int_reg(u8 type, unsigned int reg, size_t n)
@@ -157,7 +185,7 @@ static int s2mpw03_acpm_bus_write(void *context, const void *data, size_t count)
 	}
 
 	guard(mutex)(&s2m->bus_lock);
-	if (s2m->dead)
+	if (s2mpw03_bus_dead(s2m))
 		return -EIO;
 
 	dev_info(s2m->dev, "write %s 0x%02x = %*ph\n", ctx->name, d[0],
@@ -193,7 +221,7 @@ static int s2mpw03_acpm_bus_read(void *context, const void *reg_buf,
 	}
 
 	guard(mutex)(&s2m->bus_lock);
-	if (s2m->dead)
+	if (s2mpw03_bus_dead(s2m))
 		return -EIO;
 
 	if (val_size == 1)
@@ -223,7 +251,7 @@ static int s2mpw03_acpm_bus_update_bits(void *context, unsigned int reg,
 	}
 
 	guard(mutex)(&s2m->bus_lock);
-	if (s2m->dead)
+	if (s2mpw03_bus_dead(s2m))
 		return -EIO;
 
 	/* the gauge driver selects its input before every current reading */
