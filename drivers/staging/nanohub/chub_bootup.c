@@ -91,6 +91,7 @@ MODULE_PARM_DESC(fw_name, "CHUB firmware file (default: os.checked.bin)");
 
 static DEFINE_MUTEX(poweron_mutex);
 static enum chub_stage stage_done;	/* resets with the module */
+static bool block_powered;		/* by us, also if stage 1 failed later */
 
 bool contexthub_auto_reset(void)
 {
@@ -448,14 +449,30 @@ int contexthub_download_cm55_image(struct contexthub_ipc_info *chub)
 	return ret;
 }
 
+/*
+ * The first two windows of the hub lead to the chip id and the PMU, both are
+ * used by the firmware. The other ones (display controller, its GPIOs,
+ * GPIO_PERI, CMU_TOP) are for the low power display firmware.
+ */
+#define BAAW_D_NEEDED	8
+static bool few_windows;
+module_param(few_windows, bool, 0444);
+MODULE_PARM_DESC(few_windows, "keep the hub away from display, GPIO and CMU_TOP registers");
+
 static int contexthub_set_baaw(struct contexthub_ipc_info *chub)
 {
 	const u32 c[4] = {
 		chub->baaw_info.baaw_c_chub_start, chub->baaw_info.baaw_c_chub_end,
 		chub->baaw_info.baaw_c_chub_remap, BAAW_RW_ACCESS_ENABLE,
 	};
-	const u32 *d = chub->baaw_info.baaw_d_chub_values;
+	const u32 *stock = chub->baaw_info.baaw_d_chub_values;
+	u32 d[ARRAY_SIZE(chub->baaw_info.baaw_d_chub_values)];
 	int ret, i, bad = 0;
+
+	/* 4 values a window: start, end, address on the bus, access */
+	for (i = 0; i < ARRAY_SIZE(d); i++)
+		d[i] = (few_windows && i >= BAAW_D_NEEDED && i % 4 == 3) ?
+			0 : stock[i];
 
 	/* tzpc setting */
 	ret = exynos_smc(SMC_CMD_CONN_IF,
@@ -469,12 +486,12 @@ static int contexthub_set_baaw(struct contexthub_ipc_info *chub)
 	for (i = 0; i < 4; i++)
 		__raw_writel(c[i], chub->baaw_c_chub + i * 4);
 	/* BAAW-D-CHUB for CHUB to access SFRs */
-	for (i = 0; i < ARRAY_SIZE(chub->baaw_info.baaw_d_chub_values) && d[i]; i++)
+	for (i = 0; i < ARRAY_SIZE(d) && (i % 4 ? stock[i - i % 4] : stock[i]); i++)
 		__raw_writel(d[i], chub->baaw_d_chub + i * 4);
 
 	for (i = 0; i < 4; i++)
 		bad += __raw_readl(chub->baaw_c_chub + i * 4) != c[i];
-	for (i = 0; i < ARRAY_SIZE(chub->baaw_info.baaw_d_chub_values) && d[i]; i++)
+	for (i = 0; i < ARRAY_SIZE(d) && (i % 4 ? stock[i - i % 4] : stock[i]); i++)
 		bad += __raw_readl(chub->baaw_d_chub + i * 4) != d[i];
 	/* not fatal: write-only registers would look like this, too */
 	nanohub_dev_info(chub->dev, "tzpc and baaw set, %d D values, %d read back differently\n",
@@ -491,6 +508,9 @@ static int contexthub_reset_prepare(struct contexthub_ipc_info *chub)
 		nanohub_err("%s: reset release cfg fail\n", __func__);
 		return ret;
 	}
+	ret = chub_pmucal_sram_wait();
+	if (ret)
+		return ret;
 
 	/* baaw config */
 	nanohub_dev_info(chub->dev, "%s: tzpc and baaw set\n", __func__);
@@ -554,6 +574,11 @@ int contexthub_reset(struct contexthub_ipc_info *chub, bool force_load,
 		//err = CHUB_ERR_NONE;
 	}
 #endif
+	/* before anything is switched off */
+	if (!chub_pmucal_reset_allowed()) {
+		nanohub_dev_err(chub->dev, "no restart of the CHUB (allow_reset=0), err %d\n", err);
+		return -EPERM;
+	}
 #if IS_ENABLED(CONFIG_EXYNOS_SYSTEM_EVENT)
 	if (chub->sysevent_dev) {
 		if (chub->sysevent_status == NULL || chub->sysevent_status == PTR_ERR) {
@@ -801,11 +826,15 @@ static int contexthub_block_on(struct contexthub_ipc_info *chub)
 		return -EBUSY;
 	}
 
-	ret = chub_pmucal_sram_on();
+	/* the banks answer only when the block has power, see below */
+	ret = chub_pmucal_sram_config();
 	if (ret)
 		return ret;
 
-	if (chub_pmucal_cpu_running()) {
+	if (block_powered ||
+	    (chub_pmucal_block_powered() && !chub_pmucal_cpu_running())) {
+		nanohub_dev_info(chub->dev, "block was powered before, only checked again\n");
+	} else if (chub_pmucal_cpu_running()) {
 		/* left running: Samsung's reset sequence instead of the first power on */
 		nanohub_dev_warn(chub->dev, "CHUB is already running, reset\n");
 		ret = cal_chub_reset_assert() ?: cal_chub_reset_release_config();
@@ -817,8 +846,15 @@ static int contexthub_block_on(struct contexthub_ipc_info *chub)
 		 */
 		if (!ret && !chub_pmucal_block_configured()) {
 			nanohub_dev_warn(chub->dev, "CHUB_CONFIGURATION is off, release config\n");
-			ret = cal_chub_reset_release_config();
+			/* a request to the APM firmware, too */
+			ret = chub_pmucal_reset_allowed() ?
+				cal_chub_reset_release_config() : -EPERM;
 		}
+	}
+	if (!ret) {
+		block_powered = true;
+		/* nothing in the block is touched before the SRAM is on */
+		ret = chub_pmucal_sram_wait();
 	}
 	if (!ret)
 		ret = contexthub_set_baaw(chub);
@@ -928,6 +964,10 @@ int contexthub_poweron(struct contexthub_ipc_info *chub)
 			enable_irq(chub->irq_wdt);
 		}
 		stage_done = CHUB_STAGE_RUN;
+
+		/* it cannot be stopped again without a reset: keep the driver */
+		if (!chub_pmucal_reset_allowed())
+			__module_get(THIS_MODULE);
 
 		ret = contexthub_soc_poweron(chub);
 		if (ret) {
@@ -1079,6 +1119,21 @@ static void handle_debug_work_func(struct work_struct *work)
 	mutex_unlock(&chub_err_mutex);
 }
 
+/*
+ * The hub looks for its sensors when the framework starts. Each I2C error
+ * writes about 30 lines, more than the ring holds until the next interrupt.
+ */
+static void chub_drain_probe_log(struct contexthub_ipc_info *chub)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(3000);
+
+	while (time_before(jiffies, end) &&
+	       atomic_read(&chub->chub_status) == CHUB_ST_RUN) {
+		contexthub_log_active_work(chub);
+		usleep_range(5000, 6000);
+	}
+}
+
 static ssize_t chub_poweron(struct device *dev,
 			    struct device_attribute *attr,
 			    const char *buf, size_t count)
@@ -1090,8 +1145,10 @@ static ssize_t chub_poweron(struct device *dev,
 	if (atomic_read(&chub->chub_status) != CHUB_ST_RUN)
 		ret = contexthub_poweron(chub);
 #ifdef CONFIG_SENSORS_SSP
-	if (!ret && contexthub_sensors_wanted())
+	if (!ret && contexthub_sensors_wanted()) {
 		ssp_platform_start_refrsh_task(chub->ssp_data);
+		chub_drain_probe_log(chub);
+	}
 #endif
 
 	return ret < 0 && ret != -EAGAIN ? ret : count;
@@ -1287,8 +1344,9 @@ void contexthub_bootup_exit(struct contexthub_ipc_info *chub)
 		}
 	}
 	atomic_set(&chub->chub_status, CHUB_ST_NO_POWER);
-	if (stage_done >= CHUB_STAGE_BLOCK && cal_chub_reset_assert())
-		nanohub_dev_err(chub->dev, "CHUB not stopped\n");
+	if (block_powered && cal_chub_reset_assert())
+		nanohub_dev_warn(chub->dev, "CHUB block stays powered\n");
+	block_powered = false;
 	stage_done = CHUB_STAGE_STATE;
 	mutex_unlock(&poweron_mutex);
 
