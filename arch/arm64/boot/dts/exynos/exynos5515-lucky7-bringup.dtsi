@@ -9,7 +9,6 @@
 &hsi2c_0 { status = "disabled"; };	/* haptics */
 &hsi2c_1 { status = "disabled"; };
 &hsi2c_2 { status = "disabled"; };
-&hsi2c_3 { status = "disabled"; };	/* touch and bezel */
 &hsi2c_4 { status = "disabled"; };
 &hsi2c_5 { status = "disabled"; };
 
