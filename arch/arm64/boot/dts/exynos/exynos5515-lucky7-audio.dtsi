@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Samsung Galaxy Watch FE (lucky7) audio: speaker and two digital
+ * microphones on the AUD9001X codec block of the S2MPW03 PMIC, connected
+ * to ABOX UAIF0 (I2S) with the codec MCLK on gpb0-0.
+ *
+ * The board part of the stock device tree (DTBO) is not available yet:
+ * everything marked "TODO live-dt" is guessed from the Samsung sources and
+ * has to be checked against /sys/firmware/fdt of the stock firmware.
+ *
+ * Copyright (c) 2026 Vicy-DE <maier_victor@web.de>
+ */
+
+/ {
+	aud9001x: audio-codec {
+		compatible = "samsung,aud9001x";
+		#sound-dai-cells = <0>;
+
+		clocks = <&cmu_dpu CLK_GOUT_DPU_AUD_CODEC_MCLK>;
+		clock-names = "mclk";
+
+		/*
+		 * The codec registers are reached through ACPM like the
+		 * S2MPW03 PMIC itself (sec-acpm s2mpw03: ACPM channel 2,
+		 * speedy channel 0). The driver finds the ACPM IPC node by
+		 * its "*-acpm-ipc" compatible, or via "samsung,acpm-ipc".
+		 * TODO live-dt: "acpm-ipc-channel" of the stock codec node.
+		 */
+		samsung,acpm-chan-id = <2>;
+		samsung,speedy-channel = <0>;
+
+		/*
+		 * TODO live-dt + power branch: supplies from the S2MPW03
+		 * regulator driver, e.g.
+		 *	vdd_ldo26-supply = <&ldo26_reg>;
+		 *	vdd_codec-supply = <&bst1_reg>;	(speaker boost, guess)
+		 * Until then the driver switches on LDO26 (L26CTRL, 0x45)
+		 * itself whenever the codec is powered.
+		 */
+		samsung,pmic-force-on-regs = <0x45>;
+	};
+
+	sound {
+		compatible = "samsung,lucky7-audio";
+		model = "lucky7";
+		samsung,audio-cpu = <&abox>;
+		samsung,audio-codec = <&aud9001x>;
+	};
+};

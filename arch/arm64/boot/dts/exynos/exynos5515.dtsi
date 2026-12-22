@@ -425,4 +425,26 @@
 };
 
 #include "exynos5515-pinctrl.dtsi"
-#include "arm/samsung/exynos-syscon-restart.dtsi"
+#include "exynos5515-display.dtsi"
+#include "exynos5515-gpu.dtsi"
+#include "exynos5515-chub.dtsi"
+#include "exynos5515-audio.dtsi"
+
+/* exynos-syscon-restart.dtsi has the registers of older SoCs: reading them aborts */
+&pmu_system_controller {
+	poweroff: syscon-poweroff {
+		compatible = "syscon-poweroff";
+		regmap = <&pmu_system_controller>;
+		offset = <0x30c>;
+		mask = <0x100>;
+		value = <0x0>;
+	};
+
+	reboot: syscon-reboot {
+		compatible = "syscon-reboot";
+		regmap = <&pmu_system_controller>;
+		offset = <0x3d00>;
+		mask = <0x2>;
+		value = <0x2>;
+	};
+};

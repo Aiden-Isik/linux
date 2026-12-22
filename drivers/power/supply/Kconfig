@@ -643,6 +643,15 @@ config FUELGAUGE_S2MPW03
 	  Fuel gauge of the Samsung S2MPW03 PMIC. Registers the "battery"
 	  power supply (capacity, status, voltage, current).
 
+config WIRELESS_P9222
+	tristate "IDT P9222 wireless power receiver"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Minimal driver for the IDT/Renesas P9222 Qi wireless power
+	  receiver found in Samsung watches. Reports whether the watch
+	  sits on a wireless charger.
+
 config CHARGER_MAX77693
 	tristate "Maxim MAX77693 battery charger driver"
 	depends on MFD_MAX77693

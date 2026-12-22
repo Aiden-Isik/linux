@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_EXYNOS5515_DPU
+	tristate "DRM support for the Samsung Exynos5515 display (DECON/DPP/DSIM)"
+	depends on DRM && OF && ARM64
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on !DRM_EXYNOS
+	select DRM_KMS_HELPER
+	select DRM_BRIDGE
+	select DRM_BRIDGE_CONNECTOR
+	select DRM_DISPLAY_HELPER
+	select DRM_GEM_DMA_HELPER
+	select DRM_PANEL_BRIDGE
+	select DRM_MIPI_DSI
+	select MFD_SYSCON
+	select VIDEOMODE_HELPERS
+	help
+	  KMS driver for the display pipeline of the Samsung Exynos5515
+	  (Exynos W920, Galaxy Watch4/Watch FE): DECON in MIPI command mode,
+	  one DPP channel as primary plane and the DSIM MIPI DSI master.
+	  It programs the hardware with Samsung's DPU 3.0 CAL and takes the
+	  display over from the bootloader.
+
+	  The DRM device is called "exynos" so that Mesa's kmsro pairs it
+	  with the GPU (panfrost).
+
+	  If M is selected the module will be called exynos5515-dpu.

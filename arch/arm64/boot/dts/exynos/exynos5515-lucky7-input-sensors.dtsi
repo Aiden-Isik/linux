@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Samsung Galaxy Watch FE (lucky7): touch, touch bezel, haptics and the
+ * CHUB sensor hub.
+ *
+ * Included at the end of exynos5515-lucky7.dts so it can amend nodes made
+ * there. The stock board overlay (dtbo) is not available yet: everything
+ * marked "TODO live-dt" is a guess to check against /sys/firmware/fdt of
+ * the stock Wear OS.
+ */
+
+/*
+ * i2c-gpio drives the lines open drain and treats "1" as released: the
+ * lines must not be flagged active low (the stock dtsi's gpio_scl/gpio_sda
+ * flags are only read by Samsung's bus recovery code, not as polarity).
+ * With active low lines every enabled bit-banged bus would be held low.
+ */
+&hsi2c_0 {
+	scl-gpios = <&gpp0 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpp0 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+};
+
+&hsi2c_1 {
+	scl-gpios = <&gpp1 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpp1 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+};
+
+&hsi2c_2 {
+	scl-gpios = <&gpp2 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpp2 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+};
+
+&hsi2c_3 {
+	scl-gpios = <&gpp3 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpp3 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+};
+
+&hsi2c_4 {
+	scl-gpios = <&gpc0 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpc0 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+};
+
+&hsi2c_5 {
+	scl-gpios = <&gpc0 2 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+	sda-gpios = <&gpc0 3 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+};
+
+/ {
+	aliases {
+		/* stable /dev/i2c-3 and i2c-3 sysfs path for the touch bus */
+		i2c3 = &hsi2c_3;
+	};
+};
+
+&pinctrl_peri {
+	/* weak pull-ups as a fallback to the board's I2C pull-ups */
+	hsi2c0_gpio_bus: hsi2c0-gpio-bus-pins {
+		samsung,pins = "gpp0-0", "gpp0-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+	};
+
+	hsi2c3_gpio_bus: hsi2c3-gpio-bus-pins {
+		samsung,pins = "gpp3-0", "gpp3-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+	};
+};
+
+&hsi2c_3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&hsi2c3_gpio_bus>;
+	i2c-gpio,delay-us = <2>;	/* ~200 kHz; stock HSI2C runs at 400 kHz */
+};
+
+/* Touch: the generic hideep driver does not speak the IST207W protocol */
+&{/soc@0/i2c@100c0000/touchscreen@6c} {
+	compatible = "hideep,ist207w";
+	interrupts = <1 IRQ_TYPE_LEVEL_LOW>;		/* gpa0-1 */
+	/* Samsung's driver drives the line high to run the controller */
+	reset-gpios = <&gpg4 0 GPIO_ACTIVE_LOW>;	/* TODO live-dt */
+	hideep,bezel;
+	/*
+	 * vdd-supply/vid-supply: "tsp_avdd_ldo"/"tsp_io_ldo" of the S2MPW03,
+	 * on from the bootloader (stock sets sec,regulator_boot_on).
+	 * TODO PMIC: add once the regulator driver exists.
+	 */
+};
+
+&contexthub {
+	/* chub_rmem (dump buffer), lpd_rmem (low power display memory) */
+	memory-region = <&{/reserved-memory/misc-rmem-10}>,
+			<&{/reserved-memory/misc-rmem-8}>;
+	/*
+	 * Heart rate sensor power: Samsung's SSP driver enables
+	 * vdd_ldo21-supply (3.3 V) and vdd_ldo23-supply (1.8 V) of the PMIC
+	 * and the "ssp,hrm_5v_onoff" GPIO. TODO PMIC / TODO live-dt.
+	 */
+	status = "okay";
+};
+
+/* Vibration motor driver of the IST207W: stock ist207w_motor@0c on hsi2c_0 */
+&hsi2c_0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&hsi2c0_gpio_bus>;
+	i2c-gpio,delay-us = <2>;
+
+	haptics@c {
+		compatible = "hideep,ist207w-haptics";
+		reg = <0x0c>;
+		hideep,motor-type = "LRA";
+		hideep,loop-type = "open";
+		hideep,frequency-dhz = <2100>;
+		hideep,strength = <0x4c>;
+		/* vdd-supply: LDO20 of the S2MPW03 (regulators are read-only for now) */
+	};
+};
