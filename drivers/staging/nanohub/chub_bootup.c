@@ -574,6 +574,11 @@ int contexthub_reset(struct contexthub_ipc_info *chub, bool force_load,
 		//err = CHUB_ERR_NONE;
 	}
 #endif
+	/* before anything is switched off */
+	if (!chub_pmucal_reset_allowed()) {
+		nanohub_dev_err(chub->dev, "no restart of the CHUB (allow_reset=0), err %d\n", err);
+		return -EPERM;
+	}
 #if IS_ENABLED(CONFIG_EXYNOS_SYSTEM_EVENT)
 	if (chub->sysevent_dev) {
 		if (chub->sysevent_status == NULL || chub->sysevent_status == PTR_ERR) {
@@ -826,7 +831,8 @@ static int contexthub_block_on(struct contexthub_ipc_info *chub)
 	if (ret)
 		return ret;
 
-	if (block_powered) {
+	if (block_powered ||
+	    (chub_pmucal_block_powered() && !chub_pmucal_cpu_running())) {
 		nanohub_dev_info(chub->dev, "block was powered before, only checked again\n");
 	} else if (chub_pmucal_cpu_running()) {
 		/* left running: Samsung's reset sequence instead of the first power on */
@@ -840,7 +846,9 @@ static int contexthub_block_on(struct contexthub_ipc_info *chub)
 		 */
 		if (!ret && !chub_pmucal_block_configured()) {
 			nanohub_dev_warn(chub->dev, "CHUB_CONFIGURATION is off, release config\n");
-			ret = cal_chub_reset_release_config();
+			/* a request to the APM firmware, too */
+			ret = chub_pmucal_reset_allowed() ?
+				cal_chub_reset_release_config() : -EPERM;
 		}
 	}
 	if (!ret) {
@@ -956,6 +964,10 @@ int contexthub_poweron(struct contexthub_ipc_info *chub)
 			enable_irq(chub->irq_wdt);
 		}
 		stage_done = CHUB_STAGE_RUN;
+
+		/* it cannot be stopped again without a reset: keep the driver */
+		if (!chub_pmucal_reset_allowed())
+			__module_get(THIS_MODULE);
 
 		ret = contexthub_soc_poweron(chub);
 		if (ret) {
@@ -1316,7 +1328,7 @@ void contexthub_bootup_exit(struct contexthub_ipc_info *chub)
 	}
 	atomic_set(&chub->chub_status, CHUB_ST_NO_POWER);
 	if (block_powered && cal_chub_reset_assert())
-		nanohub_dev_err(chub->dev, "CHUB not stopped\n");
+		nanohub_dev_warn(chub->dev, "CHUB block stays powered\n");
 	block_powered = false;
 	stage_done = CHUB_STAGE_STATE;
 	mutex_unlock(&poweron_mutex);

@@ -15,6 +15,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
 #include <linux/mfd/syscon.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -75,6 +76,18 @@ static const struct pmucal_step chub_reset_release[] = {
 #define MEMORY_CTRL_CHUB_IN	0x3fa4
 #define CHUB_SRAM_BANKS		0xff000070
 
+/*
+ * Clearing CHUB_CONFIGURATION makes the PMU ask the APM firmware to power the
+ * CHUB down. Its handler first waits, without a time limit, until the CPU of the
+ * CHUB signals standby (and the second one too, if it is on). A CPU that was
+ * never started does not: the APM then hangs for good, and the PMIC, charger and
+ * gauge behind it are out of reach until the SoC is restarted.
+ */
+#define CHUB_CPU_INT_IN		0x3340
+#define CM55_OUT		0x3520
+#define CM55_INT_IN		0x3540
+#define CPU_STANDBY		BIT(6)
+
 static const struct {
 	const char *name;
 	u32 offset;
@@ -90,9 +103,16 @@ static const struct {
 	{ "CHUB_CPU_STATUS",		0x3304 },
 	{ "CM55_CONFIGURATION",		0x3500 },
 	{ "CM55_STATUS",		0x3504 },
+	{ "CHUB_CPU_INT_IN",		CHUB_CPU_INT_IN },
+	{ "CM55_OUT",			CM55_OUT },
+	{ "CM55_INT_IN",		CM55_INT_IN },
 	{ "MEMORY_CTRL_CHUB_OUT",	MEMORY_CTRL_CHUB_OUT },
 	{ "MEMORY_CTRL_CHUB_IN",	MEMORY_CTRL_CHUB_IN },
 };
+
+static bool allow_reset;
+module_param(allow_reset, bool, 0444);
+MODULE_PARM_DESC(allow_reset, "Allow the reset of the CHUB block, which can hang the APM firmware (default: no)");
 
 static struct regmap *pmu;
 static struct device *pmu_dev;
@@ -172,6 +192,17 @@ bool chub_pmucal_cpu_running(void)
 	return chub_pmu_bit0(0x3300) || chub_pmu_bit0(0x3304);
 }
 
+bool chub_pmucal_reset_allowed(void)
+{
+	return allow_reset;
+}
+
+/* powered already, by an earlier instance of this driver */
+bool chub_pmucal_block_powered(void)
+{
+	return chub_pmu_bit0(0x2100) && chub_pmu_bit0(0x2104);
+}
+
 /* off after cal_chub_reset_assert(); SRAM and BAAW must not be accessed then */
 bool chub_pmucal_block_configured(void)
 {
@@ -218,6 +249,27 @@ int cal_chub_on(void)
 
 int cal_chub_reset_assert(void)
 {
+	unsigned int cpu, cm55_on, cm55;
+	int ret;
+
+	if (!pmu)
+		return -ENODEV;
+	if (!allow_reset) {
+		dev_warn(pmu_dev, "no reset of the CHUB (allow_reset=0), it stays on until a restart\n");
+		return -EPERM;
+	}
+
+	ret = regmap_read(pmu, CHUB_CPU_INT_IN, &cpu) ?:
+	      regmap_read(pmu, CM55_OUT, &cm55_on) ?:
+	      regmap_read(pmu, CM55_INT_IN, &cm55);
+	if (ret)
+		return ret;
+	if (!(cpu & CPU_STANDBY) || ((cm55_on & BIT(0)) && !(cm55 & CPU_STANDBY))) {
+		dev_err(pmu_dev, "CPU not in standby (%#x, %#x, %#x), a reset would hang the APM\n",
+			cpu, cm55_on, cm55);
+		return -EBUSY;
+	}
+
 	return pmucal_run("chub reset assert", chub_reset_assert,
 			  ARRAY_SIZE(chub_reset_assert));
 }

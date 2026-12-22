@@ -37,6 +37,8 @@ int chub_pmucal_init(struct platform_device *pdev);
 void chub_pmucal_report(void);
 bool chub_pmucal_cpu_running(void);
 bool chub_pmucal_block_configured(void);
+bool chub_pmucal_block_powered(void);
+bool chub_pmucal_reset_allowed(void);
 bool chub_pmucal_cm55_running(void);
 int chub_pmucal_sram_config(void);
 int chub_pmucal_sram_wait(void);
