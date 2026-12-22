@@ -630,6 +630,19 @@ config CHARGER_MAX77650
 	  Say Y to enable support for the battery charger control of MAX77650
 	  PMICs.
 
+config CHARGER_S2MPW03
+	tristate "Samsung S2MPW03 charger"
+	depends on MFD_S2MPW03
+	help
+	  Battery charger of the Samsung S2MPW03 PMIC (Galaxy Watch4/FE).
+
+config FUELGAUGE_S2MPW03
+	tristate "Samsung S2MPW03 fuel gauge and battery"
+	depends on MFD_S2MPW03
+	help
+	  Fuel gauge of the Samsung S2MPW03 PMIC. Registers the "battery"
+	  power supply (capacity, status, voltage, current).
+
 config CHARGER_MAX77693
 	tristate "Maxim MAX77693 battery charger driver"
 	depends on MFD_MAX77693

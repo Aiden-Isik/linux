@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Samsung S2MPW03 PMIC core, accessed through the Exynos ACPM firmware.
+ *
+ * On Exynos5515 the PMIC hangs off an I3C bus owned by the APM
+ * co-processor. Register accesses are ACPM IPC messages; the "type" field
+ * selects the PMIC block (top, pmic, charger, fuel gauge).
+ *
+ * The first bring-up on real hardware needs to be free of side effects:
+ *   read_only=1   (default) only read requests are sent to the firmware.
+ *                 A write is logged with its value and refused with -EPERM.
+ *                 The interrupt registers cannot be read either, reading
+ *                 clears them.
+ *   fg_monout=1   as above, except for one field: FG MONOUT_CFG 0x19 [3:0],
+ *                 which selects what the monitor register shows. The gauge
+ *                 driver needs it to read the battery current.
+ *   read_only=0   writes are passed on (and logged).
+ *
+ * The PMIC interrupt is not used: its mask registers stay as the bootloader
+ * left them and the cells poll. Regulators, RTC and power key have no cells
+ * (their vendor drivers write to the PMIC at probe), the RTC block no regmap.
+ *
+ * Ported from Samsung's 5.15 vendor driver (drivers/mfd/samsung/pmic/
+ * s2mpw03_core.c); the ACPM regmap bus follows drivers/mfd/sec-acpm.c.
+ *
+ * Copyright (C) 2016 Samsung Electronics
+ * Copyright 2020 Google Inc
+ * Copyright 2025 Linaro Ltd.
+ */
+
+#include <linux/bitops.h>
+#include <linux/cleanup.h>
+#include <linux/device.h>
+#include <linux/firmware/samsung/exynos-acpm-protocol.h>
+#include <linux/mfd/core.h>
+#include <linux/mfd/s2mpw03.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/regmap.h>
+#include <linux/string.h>
+
+#define ACPM_ADDR_BITS		8
+#define ACPM_MAX_BULK_DATA	8
+
+/* "acpm-ipc-channel" of s2mpw03mfd@1f in the stock lucky7 DTBO */
+#define S2MPW03_DEFAULT_ACPM_CHAN	2
+
+/* give up on the PMIC after this many failed transfers in a row */
+#define S2MPW03_MAX_ERRORS		3
+
+static bool read_only = true;
+module_param(read_only, bool, 0444);
+MODULE_PARM_DESC(read_only, "Refuse (and log) every PMIC register write (default: 1)");
+
+static bool fg_monout;
+module_param(fg_monout, bool, 0444);
+MODULE_PARM_DESC(fg_monout,
+		 "With read_only=1, still allow the fuel gauge monitor select 0x19[3:0] (default: 0)");
+
+static bool dump_regs = true;
+module_param(dump_regs, bool, 0444);
+MODULE_PARM_DESC(dump_regs, "Log PMIC registers at probe (bring-up aid)");
+
+struct s2mpw03_dev;
+
+struct s2mpw03_acpm_bus {
+	struct s2mpw03_dev *s2m;
+	const char *name;
+	u8 speedy_channel;
+	u8 type;
+};
+
+struct s2mpw03_dev {
+	struct device *dev;
+	struct acpm_handle *acpm;
+	unsigned int acpm_chan_id;
+
+	struct mutex bus_lock;		/* one PMIC transfer at a time */
+	unsigned int errors;		/* failed transfers in a row */
+	bool dead;			/* gave up, no more transfers */
+
+	struct regmap *top;
+	struct regmap *pmic;
+};
+
+/* ---------------------------------------------------------------------- */
+/* ACPM regmap bus (same scheme as drivers/mfd/sec-acpm.c)                 */
+/* ---------------------------------------------------------------------- */
+
+/* bus_lock held. Count errors in a row, stop talking to a PMIC that is gone. */
+static int s2mpw03_bus_result(struct s2mpw03_dev *s2m, int ret)
+{
+	if (!ret) {
+		s2m->errors = 0;
+		return 0;
+	}
+
+	if (++s2m->errors >= S2MPW03_MAX_ERRORS) {
+		s2m->dead = true;
+		dev_err(s2m->dev,
+			"%u failed transfers in a row (last: %d), giving up until the module is reloaded\n",
+			s2m->errors, ret);
+	}
+	return ret;
+}
+
+/*
+ * The INT registers (0x00-0x03 of the PMIC and charger blocks, 0x02 of the
+ * gauge) are clear on read, so reading them changes the PMIC state.
+ */
+static bool s2mpw03_is_int_reg(u8 type, unsigned int reg)
+{
+	switch (type) {
+	case S2MPW03_TYPE_PMIC:
+	case S2MPW03_TYPE_CHG:
+		return reg <= S2MPW03_PMIC_REG_INT4;
+	case S2MPW03_TYPE_FG:
+		return reg == S2MPW03_FG_REG_INT;
+	default:
+		return false;
+	}
+}
+
+static bool s2mpw03_range_has_int_reg(u8 type, unsigned int reg, size_t n)
+{
+	while (n--)
+		if (s2mpw03_is_int_reg(type, reg++))
+			return true;
+	return false;
+}
+
+/* The only write that can be allowed in read-only mode, see the top comment */
+static bool s2mpw03_is_monout_select(u8 type, unsigned int reg, unsigned int mask)
+{
+	return type == S2MPW03_TYPE_FG && reg == S2MPW03_FG_REG_MONOUT_CFG &&
+	       !(mask & ~S2MPW03_FG_MONOUT_SEL);
+}
+
+static int s2mpw03_acpm_bus_write(void *context, const void *data, size_t count)
+{
+	struct s2mpw03_acpm_bus *ctx = context;
+	struct s2mpw03_dev *s2m = ctx->s2m;
+	const struct acpm_pmic_ops *ops = &s2m->acpm->ops->pmic;
+	size_t val_count = count - BITS_TO_BYTES(ACPM_ADDR_BITS);
+	const u8 *d = data;
+	int ret;
+
+	if (val_count < 1 || val_count > ACPM_MAX_BULK_DATA)
+		return -EINVAL;
+
+	if (read_only) {
+		dev_info(s2m->dev, "read-only: not written: %s 0x%02x = %*ph\n",
+			 ctx->name, d[0], (int)val_count, &d[1]);
+		return -EPERM;
+	}
+
+	guard(mutex)(&s2m->bus_lock);
+	if (s2m->dead)
+		return -EIO;
+
+	dev_info(s2m->dev, "write %s 0x%02x = %*ph\n", ctx->name, d[0],
+		 (int)val_count, &d[1]);
+	if (val_count == 1)
+		ret = ops->write_reg(s2m->acpm, s2m->acpm_chan_id, ctx->type,
+				     d[0], ctx->speedy_channel, d[1]);
+	else
+		ret = ops->bulk_write(s2m->acpm, s2m->acpm_chan_id, ctx->type,
+				      d[0], ctx->speedy_channel, val_count,
+				      &d[1]);
+	return s2mpw03_bus_result(s2m, ret);
+}
+
+static int s2mpw03_acpm_bus_read(void *context, const void *reg_buf,
+				 size_t reg_size, void *val_buf,
+				 size_t val_size)
+{
+	struct s2mpw03_acpm_bus *ctx = context;
+	struct s2mpw03_dev *s2m = ctx->s2m;
+	const struct acpm_pmic_ops *ops = &s2m->acpm->ops->pmic;
+	const u8 *r = reg_buf;
+	int ret;
+
+	if (reg_size != BITS_TO_BYTES(ACPM_ADDR_BITS) || !val_size ||
+	    val_size > ACPM_MAX_BULK_DATA)
+		return -EINVAL;
+
+	if (read_only && s2mpw03_range_has_int_reg(ctx->type, r[0], val_size)) {
+		dev_info(s2m->dev, "read-only: not read (clears on read): %s 0x%02x\n",
+			 ctx->name, r[0]);
+		return -EPERM;
+	}
+
+	guard(mutex)(&s2m->bus_lock);
+	if (s2m->dead)
+		return -EIO;
+
+	if (val_size == 1)
+		ret = ops->read_reg(s2m->acpm, s2m->acpm_chan_id, ctx->type,
+				    r[0], ctx->speedy_channel, val_buf);
+	else
+		ret = ops->bulk_read(s2m->acpm, s2m->acpm_chan_id, ctx->type,
+				     r[0], ctx->speedy_channel, val_size,
+				     val_buf);
+	return s2mpw03_bus_result(s2m, ret);
+}
+
+static int s2mpw03_acpm_bus_update_bits(void *context, unsigned int reg,
+					unsigned int mask, unsigned int val)
+{
+	struct s2mpw03_acpm_bus *ctx = context;
+	struct s2mpw03_dev *s2m = ctx->s2m;
+	const struct acpm_pmic_ops *ops = &s2m->acpm->ops->pmic;
+	bool monout = s2mpw03_is_monout_select(ctx->type, reg, mask);
+	int ret;
+
+	if (read_only && !(fg_monout && monout)) {
+		dev_info_ratelimited(s2m->dev,
+				     "read-only: not written: %s 0x%02x mask 0x%02x = 0x%02x\n",
+				     ctx->name, reg, mask, val);
+		return -EPERM;
+	}
+
+	guard(mutex)(&s2m->bus_lock);
+	if (s2m->dead)
+		return -EIO;
+
+	/* the gauge driver selects its input before every current reading */
+	if (!monout)
+		dev_info(s2m->dev, "write %s 0x%02x mask 0x%02x = 0x%02x\n",
+			 ctx->name, reg, mask, val);
+	ret = ops->update_reg(s2m->acpm, s2m->acpm_chan_id, ctx->type,
+			      reg & 0xff, ctx->speedy_channel, val, mask);
+	return s2mpw03_bus_result(s2m, ret);
+}
+
+static const struct regmap_bus s2mpw03_acpm_regmap_bus = {
+	.write = s2mpw03_acpm_bus_write,
+	.read = s2mpw03_acpm_bus_read,
+	.reg_update_bits = s2mpw03_acpm_bus_update_bits,
+	.max_raw_read = ACPM_MAX_BULK_DATA,
+	.max_raw_write = ACPM_MAX_BULK_DATA,
+};
+
+/* keeps regmap's debugfs dump away from the clear-on-read registers */
+static bool s2mpw03_precious_int(struct device *dev, unsigned int reg)
+{
+	return reg <= S2MPW03_PMIC_REG_INT4;
+}
+
+static bool s2mpw03_precious_fg_int(struct device *dev, unsigned int reg)
+{
+	return reg == S2MPW03_FG_REG_INT;
+}
+
+/*
+ * No register cache: every access goes to the chip, as in the vendor driver.
+ * Fine for bring-up; a cache can come later.
+ */
+#define S2MPW03_REGMAP_CFG(_name, ...)			\
+	{						\
+		.name = _name,				\
+		.reg_bits = ACPM_ADDR_BITS,		\
+		.val_bits = 8,				\
+		.max_register = 0xff,			\
+		.cache_type = REGCACHE_NONE,		\
+		__VA_ARGS__				\
+	}
+
+static const struct regmap_config s2mpw03_regmap_cfg[] = {
+	S2MPW03_REGMAP_CFG(S2MPW03_REGMAP_TOP),
+	S2MPW03_REGMAP_CFG(S2MPW03_REGMAP_PMIC, .precious_reg = s2mpw03_precious_int),
+	S2MPW03_REGMAP_CFG(S2MPW03_REGMAP_CHG, .precious_reg = s2mpw03_precious_int),
+	S2MPW03_REGMAP_CFG(S2MPW03_REGMAP_FG, .precious_reg = s2mpw03_precious_fg_int),
+};
+
+static const u8 s2mpw03_regmap_type[] = {
+	S2MPW03_TYPE_TOP,
+	S2MPW03_TYPE_PMIC,
+	S2MPW03_TYPE_CHG,
+	S2MPW03_TYPE_FG,
+};
+
+static struct regmap *s2mpw03_regmap_init(struct s2mpw03_dev *s2m, int idx)
+{
+	struct device *dev = s2m->dev;
+	struct s2mpw03_acpm_bus *ctx;
+	struct regmap *map;
+
+	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return ERR_PTR(-ENOMEM);
+
+	ctx->s2m = s2m;
+	ctx->name = s2mpw03_regmap_cfg[idx].name;
+	ctx->speedy_channel = 0;	/* vendor MAIN_CHANNEL */
+	ctx->type = s2mpw03_regmap_type[idx];
+
+	/* devm_regmap_init() also attaches the map to dev by name */
+	map = devm_regmap_init(dev, &s2mpw03_acpm_regmap_bus, ctx,
+			       &s2mpw03_regmap_cfg[idx]);
+	if (IS_ERR(map))
+		dev_err(dev, "regmap %s: %pe\n", s2mpw03_regmap_cfg[idx].name,
+			map);
+	return map;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Child devices                                                           */
+/* ---------------------------------------------------------------------- */
+
+static const struct mfd_cell s2mpw03_devs[] = {
+	MFD_CELL_OF("s2mpw03-fuelgauge", NULL, NULL, 0, 0,
+		    "samsung,s2mpw03-fuelgauge"),
+	MFD_CELL_OF("s2mpw03-charger", NULL, NULL, 0, 0,
+		    "samsung,s2mpw03-charger"),
+};
+
+/* Log a register range (not the INT registers, reading clears them) */
+static int s2mpw03_dump(struct s2mpw03_dev *s2m, struct regmap *map,
+			const char *name, int first, int last)
+{
+	u8 buf[ACPM_MAX_BULK_DATA];
+	int reg, n, ret;
+
+	for (reg = first; reg <= last; reg += n) {
+		n = min_t(int, last - reg + 1, sizeof(buf) - reg % sizeof(buf));
+		ret = regmap_bulk_read(map, reg, buf, n);
+		if (ret)
+			return ret;
+		dev_info(s2m->dev, "%s %02x: %*ph\n", name, reg, n, buf);
+	}
+	return 0;
+}
+
+static int s2mpw03_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct s2mpw03_dev *s2m;
+	unsigned int id, id2;
+	int i, ret;
+
+	s2m = devm_kzalloc(dev, sizeof(*s2m), GFP_KERNEL);
+	if (!s2m)
+		return -ENOMEM;
+	s2m->dev = dev;
+	mutex_init(&s2m->bus_lock);
+	platform_set_drvdata(pdev, s2m);
+
+	dev_info(dev, "mode: %s%s\n",
+		 read_only ? "READ-ONLY" : "WRITES ENABLED",
+		 read_only && fg_monout ? " except FG monitor select" : "");
+
+	/* The PMIC node is a child of the ACPM node, as for s2mpg10 */
+	s2m->acpm = devm_acpm_get_by_node(dev, dev->parent->of_node);
+	if (IS_ERR(s2m->acpm))
+		return dev_err_probe(dev, PTR_ERR(s2m->acpm),
+				     "failed to get ACPM handle\n");
+
+	s2m->acpm_chan_id = S2MPW03_DEFAULT_ACPM_CHAN;
+	of_property_read_u32(dev->of_node, "samsung,acpm-ipc-channel",
+			     &s2m->acpm_chan_id);
+
+	for (i = 0; i < ARRAY_SIZE(s2mpw03_regmap_cfg); i++) {
+		struct regmap *map = s2mpw03_regmap_init(s2m, i);
+
+		if (IS_ERR(map))
+			return PTR_ERR(map);
+		if (s2mpw03_regmap_type[i] == S2MPW03_TYPE_TOP)
+			s2m->top = map;
+		else if (s2mpw03_regmap_type[i] == S2MPW03_TYPE_PMIC)
+			s2m->pmic = map;
+	}
+
+	ret = regmap_read(s2m->top, S2MPW03_TOP_REG_PMICID, &id);
+	if (!ret)
+		ret = regmap_read(s2m->top, S2MPW03_TOP_REG_PMICID, &id2);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "no answer on ACPM channel %u (wrong samsung,acpm-ipc-channel?)\n",
+				     s2m->acpm_chan_id);
+	if (id != id2)
+		return dev_err_probe(dev, -ENODEV, "PMICID not stable: 0x%02x, 0x%02x\n",
+				     id, id2);
+	/* a bus without a chip reads all zeroes or all ones; so can an early rev */
+	if (id == 0x00 || id == 0xff) {
+		u8 probe[ACPM_MAX_BULK_DATA];
+
+		ret = regmap_bulk_read(s2m->pmic, S2MPW03_PMIC_REG_INT1M, probe,
+				       sizeof(probe));
+		if (ret)
+			return dev_err_probe(dev, ret, "PMIC block read failed\n");
+		if (!memchr_inv(probe, id, sizeof(probe)))
+			return dev_err_probe(dev, -ENODEV,
+					     "all registers read 0x%02x, no PMIC there\n",
+					     id);
+	}
+	dev_info(dev, "S2MPW03 rev 0x%x otp 0x%x (PMICID 0x%02x) on ACPM channel %u\n",
+		 (id & S2MPW03_PMICID_REV_MASK) >> 4,
+		 id & S2MPW03_PMICID_OTP_MASK, id, s2m->acpm_chan_id);
+
+	if (dump_regs) {
+		ret = s2mpw03_dump(s2m, s2m->top, "top", S2MPW03_TOP_REG_INTSRC,
+				   S2MPW03_TOP_REG_INTSRC_MASK);
+		if (!ret)
+			ret = s2mpw03_dump(s2m, s2m->pmic, "pmic",
+					   S2MPW03_PMIC_REG_INT1M,
+					   S2MPW03_PMIC_REG_LDO_CTRL2);
+		if (ret)
+			return dev_err_probe(dev, ret, "register dump failed\n");
+	}
+
+	ret = devm_mfd_add_devices(dev, PLATFORM_DEVID_NONE, s2mpw03_devs,
+				   ARRAY_SIZE(s2mpw03_devs), NULL, 0, NULL);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to add MFD cells\n");
+
+	return 0;
+}
+
+static const struct of_device_id s2mpw03_of_match[] = {
+	{ .compatible = "samsung,s2mpw03-pmic" },
+	{ }
+};
+/* Bring-up: no MODULE_DEVICE_TABLE() on purpose, load by hand only */
+
+static struct platform_driver s2mpw03_driver = {
+	.driver = {
+		.name = "s2mpw03-acpm",
+		.of_match_table = s2mpw03_of_match,
+	},
+	.probe = s2mpw03_probe,
+};
+module_platform_driver(s2mpw03_driver);
+
+MODULE_DESCRIPTION("Samsung S2MPW03 PMIC core (ACPM)");
+MODULE_LICENSE("GPL");

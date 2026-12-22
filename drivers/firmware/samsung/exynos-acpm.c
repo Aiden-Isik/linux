@@ -40,6 +40,12 @@
 #define ACPM_TX_TIMEOUT_US		500000
 
 #define ACPM_GS101_INITDATA_BASE	0xa000
+/*
+ * Exynos5515 (s5e5515): "initdata-base = <0x6900>" in Samsung's
+ * s5e5515-acpm.dtsi; the framework/channel structures in SRAM have the
+ * same layout as on gs101 (checked against Samsung's fw_header/framework.h).
+ */
+#define ACPM_EXYNOS5515_INITDATA_BASE	0x6900
 
 /**
  * struct acpm_shmem - shared memory configuration information.
@@ -139,6 +145,7 @@ struct acpm_rx_data {
  * @id:		channel ID.
  * @poll_completion:	indicates if the transfer needs to be polled for
  *			completion or interrupt mode is used.
+ * @started:	a message was sent on this channel. Protected by @tx_lock.
  * @bitmap_seqnum: bitmap that tracks the messages on the TX/RX queues.
  * @rx_data:	internal buffer used to drain the RX queue.
  */
@@ -156,6 +163,7 @@ struct acpm_chan {
 	u8 seqnum;
 	u8 id;
 	bool poll_completion;
+	bool started;
 
 	DECLARE_BITMAP(bitmap_seqnum, ACPM_SEQNUM_MAX - 1);
 	struct acpm_rx_data rx_data[ACPM_SEQNUM_MAX];
@@ -169,6 +177,7 @@ struct acpm_chan {
  * @dev:	pointer to the exynos-acpm device.
  * @handle:	instance of acpm_handle to send to clients.
  * @num_chans:	number of channels available for this controller.
+ * @sram_size:	size of the SRAM mapping.
  */
 struct acpm_info {
 	struct acpm_shmem __iomem *shmem;
@@ -177,12 +186,14 @@ struct acpm_info {
 	struct device *dev;
 	struct acpm_handle handle;
 	u32 num_chans;
+	resource_size_t sram_size;
 };
 
 /**
  * struct acpm_match_data - of_device_id data.
  * @initdata_base:	offset in SRAM where the channels configuration resides.
  * @acpm_clk_dev_name:	base name for the ACPM clocks device that we're registering.
+ *			NULL if the SoC has no ACPM clocks support (yet).
  */
 struct acpm_match_data {
 	loff_t initdata_base;
@@ -236,6 +247,10 @@ static int acpm_get_rx(struct acpm_chan *achan, const struct acpm_xfer *xfer,
 
 	rx_front = readl(achan->rx.front);
 	i = readl(achan->rx.rear);
+
+	/* The drain loop below would never end on an index outside the queue */
+	if (rx_front >= achan->qlen || i >= achan->qlen)
+		return -EIO;
 
 	tx_seqnum = FIELD_GET(ACPM_PROTOCOL_SEQNUM, xfer->txd[0]);
 
@@ -370,13 +385,18 @@ static int acpm_wait_for_queue_slots(struct acpm_chan *achan, u32 next_tx_front)
 
 	/*
 	 * Wait for RX front to keep up with TX front. Make sure there's at
-	 * least one element between them.
+	 * least one element between them. Only meaningful while responses are
+	 * outstanding: the bootloader may have left the two queues at
+	 * unrelated indexes.
 	 */
-	ret = readl_poll_timeout(achan->rx.front, val, next_tx_front != val, 0,
-				 ACPM_TX_TIMEOUT_US);
-	if (ret) {
-		dev_err(achan->acpm->dev, "RX front can not keep up with TX front.\n");
-		return ret;
+	if (!bitmap_empty(achan->bitmap_seqnum, ACPM_SEQNUM_MAX - 1)) {
+		ret = readl_poll_timeout(achan->rx.front, val,
+					 next_tx_front != val, 0,
+					 ACPM_TX_TIMEOUT_US);
+		if (ret) {
+			dev_err(achan->acpm->dev, "RX front can not keep up with TX front.\n");
+			return ret;
+		}
 	}
 
 	ret = readl_poll_timeout(achan->tx.rear, val, next_tx_front != val, 0,
@@ -453,6 +473,30 @@ static int acpm_wait_for_message_response(struct acpm_chan *achan,
 }
 
 /**
+ * acpm_drop_stale_rx() - drop responses that are not ours.
+ * @achan:	ACPM channel info.
+ *
+ * Called before the first message on a channel. A response the bootloader (or
+ * a previous kernel) left in the RX queue could carry the sequence number we
+ * are about to use and be taken for the answer.
+ */
+static void acpm_drop_stale_rx(struct acpm_chan *achan)
+{
+	u32 front, rear;
+
+	guard(mutex)(&achan->rx_lock);
+
+	front = readl(achan->rx.front);
+	rear = readl(achan->rx.rear);
+	if (front == rear)
+		return;
+
+	dev_warn(achan->acpm->dev, "ch:%u dropping stale responses (rear %u, front %u)\n",
+		 achan->id, rear, front);
+	writel(front, achan->rx.rear);
+}
+
+/**
  * acpm_do_xfer() - do one transfer.
  * @handle:	pointer to the acpm handle.
  * @xfer:	transfer to initiate and wait for response.
@@ -486,7 +530,18 @@ int acpm_do_xfer(struct acpm_handle *handle, const struct acpm_xfer *xfer)
 	msg.chan_type = EXYNOS_MBOX_CHAN_TYPE_DOORBELL;
 
 	scoped_guard(mutex, &achan->tx_lock) {
+		if (!achan->started) {
+			acpm_drop_stale_rx(achan);
+			achan->started = true;
+		}
+
 		tx_front = readl(achan->tx.front);
+		if (tx_front >= achan->qlen) {
+			dev_err_ratelimited(achan->acpm->dev,
+					    "ch:%u bad TX front %u\n",
+					    achan->id, tx_front);
+			return -EIO;
+		}
 		idx = (tx_front + 1) % achan->qlen;
 
 		ret = acpm_wait_for_queue_slots(achan, idx);
@@ -540,34 +595,100 @@ void acpm_set_xfer(struct acpm_xfer *xfer, u32 *cmd, size_t cmdcnt,
 	}
 }
 
+/* Limits for the channel descriptors read from SRAM. */
+#define ACPM_MAX_CHANS		16	/* doorbell bits of the mailbox */
+#define ACPM_MAX_QLEN		256
+#define ACPM_MAX_MLEN		256
+
+/**
+ * acpm_shmem_range_ok() - check that an SRAM range is aligned and mapped.
+ * @acpm:	pointer to driver data.
+ * @off:	offset in SRAM, as found in SRAM.
+ * @len:	length in bytes.
+ */
+static bool acpm_shmem_range_ok(const struct acpm_info *acpm, u32 off, size_t len)
+{
+	return IS_ALIGNED(off, sizeof(u32)) && off < acpm->sram_size &&
+	       len <= acpm->sram_size - off;
+}
+
 /**
  * acpm_chan_shmem_get_params() - get channel parameters and addresses of the
  * TX/RX queues.
  * @achan:	ACPM channel info.
  * @chan_shmem:	__iomem pointer to a channel described in shared memory.
+ * @idx:	index of the channel descriptor.
+ *
+ * The descriptors come from the firmware. One that does not make sense (wrong
+ * initdata base, firmware not running) disables the channel, mlen = 0 makes
+ * acpm_do_xfer() refuse it, instead of sending us outside of the mapping.
  */
 static void acpm_chan_shmem_get_params(struct acpm_chan *achan,
-				struct acpm_chan_shmem __iomem *chan_shmem)
+				       struct acpm_chan_shmem __iomem *chan_shmem,
+				       int idx)
 {
-	void __iomem *base = achan->acpm->sram_base;
+	const struct acpm_info *acpm = achan->acpm;
+	void __iomem *base = acpm->sram_base;
 	struct acpm_queue *rx = &achan->rx;
 	struct acpm_queue *tx = &achan->tx;
+	u32 id, mlen, qlen, txb, txr, txf, rxb, rxr, rxf;
+	size_t qsize;
 
-	achan->mlen = readl(&chan_shmem->mlen);
+	id = readl(&chan_shmem->id);
+	mlen = readl(&chan_shmem->mlen);
+	qlen = readl(&chan_shmem->qlen);
 	achan->poll_completion = readl(&chan_shmem->poll_completion);
-	achan->id = readl(&chan_shmem->id);
-	achan->qlen = readl(&chan_shmem->qlen);
 
-	tx->base = base + readl(&chan_shmem->rx_base);
-	tx->rear = base + readl(&chan_shmem->rx_rear);
-	tx->front = base + readl(&chan_shmem->rx_front);
+	txb = readl(&chan_shmem->rx_base);
+	txr = readl(&chan_shmem->rx_rear);
+	txf = readl(&chan_shmem->rx_front);
+	rxb = readl(&chan_shmem->tx_base);
+	rxr = readl(&chan_shmem->tx_rear);
+	rxf = readl(&chan_shmem->tx_front);
 
-	rx->base = base + readl(&chan_shmem->tx_base);
-	rx->rear = base + readl(&chan_shmem->tx_rear);
-	rx->front = base + readl(&chan_shmem->tx_front);
+	achan->id = idx;
+	achan->mlen = 0;
+	achan->qlen = 0;
 
-	dev_vdbg(achan->acpm->dev, "ID = %d poll = %d, mlen = %d, qlen = %d\n",
-		 achan->id, achan->poll_completion, achan->mlen, achan->qlen);
+	qsize = (size_t)min_t(u32, mlen, ACPM_MAX_MLEN) *
+		min_t(u32, qlen, ACPM_MAX_QLEN);
+	if (id != idx || !mlen || mlen > ACPM_MAX_MLEN ||
+	    !IS_ALIGNED(mlen, sizeof(u32)) || qlen < 2 || qlen > ACPM_MAX_QLEN ||
+	    !acpm_shmem_range_ok(acpm, txb, qsize) ||
+	    !acpm_shmem_range_ok(acpm, rxb, qsize) ||
+	    !acpm_shmem_range_ok(acpm, txr, sizeof(u32)) ||
+	    !acpm_shmem_range_ok(acpm, txf, sizeof(u32)) ||
+	    !acpm_shmem_range_ok(acpm, rxr, sizeof(u32)) ||
+	    !acpm_shmem_range_ok(acpm, rxf, sizeof(u32))) {
+		dev_info(acpm->dev,
+			 "chan %d not usable: id %#x mlen %#x qlen %#x tx %#x/%#x/%#x rx %#x/%#x/%#x\n",
+			 idx, id, mlen, qlen, txb, txr, txf, rxb, rxr, rxf);
+		return;
+	}
+
+	achan->mlen = mlen;
+	achan->qlen = qlen;
+
+	tx->base = base + txb;
+	tx->rear = base + txr;
+	tx->front = base + txf;
+
+	rx->base = base + rxb;
+	rx->rear = base + rxr;
+	rx->front = base + rxf;
+
+	/*
+	 * Logged at info level for bring-up of new SoCs (exynos5515). In
+	 * Samsung's struct ipc_channel the reserved words are "field",
+	 * "owner" (plugin id) and "type" (1: queue, 2: buffer).
+	 */
+	dev_info(acpm->dev,
+		 "chan %d: poll %d mlen %u qlen %u owner %d type %u tx %u/%u rx %u/%u\n",
+		 idx, achan->poll_completion, mlen, qlen,
+		 (int)readl(&chan_shmem->reserved[1]),
+		 readl(&chan_shmem->reserved[2]),
+		 readl(tx->rear), readl(tx->front),
+		 readl(rx->rear), readl(rx->front));
 }
 
 /**
@@ -627,9 +748,20 @@ static int acpm_channels_init(struct acpm_info *acpm)
 	struct acpm_shmem __iomem *shmem = acpm->shmem;
 	struct acpm_chan_shmem __iomem *chans_shmem;
 	struct device *dev = acpm->dev;
+	u32 chans_off;
 	int i, ret;
 
 	acpm->num_chans = readl(&shmem->num_chans);
+	chans_off = readl(&shmem->chans);
+	if (!acpm->num_chans || acpm->num_chans > ACPM_MAX_CHANS ||
+	    !acpm_shmem_range_ok(acpm, chans_off,
+				 acpm->num_chans * sizeof(*chans_shmem))) {
+		dev_err(dev, "no ACPM framework data in SRAM (%u channels at %#x)\n",
+			acpm->num_chans, chans_off);
+		acpm->num_chans = 0;
+		return -ENODEV;
+	}
+
 	acpm->chans = devm_kcalloc(dev, acpm->num_chans, sizeof(*acpm->chans),
 				   GFP_KERNEL);
 	if (!acpm->chans)
@@ -639,7 +771,7 @@ static int acpm_channels_init(struct acpm_info *acpm)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to add mbox free action.\n");
 
-	chans_shmem = acpm->sram_base + readl(&shmem->chans);
+	chans_shmem = acpm->sram_base + chans_off;
 
 	for (i = 0; i < acpm->num_chans; i++) {
 		struct acpm_chan_shmem __iomem *chan_shmem = &chans_shmem[i];
@@ -648,7 +780,7 @@ static int acpm_channels_init(struct acpm_info *acpm)
 
 		achan->acpm = acpm;
 
-		acpm_chan_shmem_get_params(achan, chan_shmem);
+		acpm_chan_shmem_get_params(achan, chan_shmem, i);
 
 		ret = acpm_achan_alloc_cmds(achan);
 		if (ret)
@@ -731,8 +863,12 @@ static int acpm_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EINVAL,
 				     "Failed to get match data.\n");
 
+	if (match_data->initdata_base + sizeof(*acpm->shmem) > size)
+		return dev_err_probe(dev, -EINVAL, "Shared memory too small.\n");
+
 	acpm->shmem = acpm->sram_base + match_data->initdata_base;
 	acpm->dev = dev;
+	acpm->sram_size = size;
 
 	ret = acpm_channels_init(acpm);
 	if (ret)
@@ -741,6 +877,9 @@ static int acpm_probe(struct platform_device *pdev)
 	acpm->handle.ops = &exynos_acpm_driver_ops;
 
 	platform_set_drvdata(pdev, acpm);
+
+	if (!match_data->acpm_clk_dev_name)
+		return devm_of_platform_populate(dev);
 
 	acpm_clk_pdev = platform_device_register_data(dev,
 						match_data->acpm_clk_dev_name,
@@ -881,14 +1020,27 @@ static const struct acpm_match_data acpm_gs101 = {
 	.acpm_clk_dev_name = "gs101-acpm-clk",
 };
 
+static const struct acpm_match_data acpm_exynos5515 = {
+	.initdata_base = ACPM_EXYNOS5515_INITDATA_BASE,
+	/* DVFS through ACPM is not wired up for exynos5515 yet. */
+	.acpm_clk_dev_name = NULL,
+};
+
 static const struct of_device_id acpm_match[] = {
 	{
 		.compatible = "google,gs101-acpm-ipc",
 		.data = &acpm_gs101,
 	},
+	{
+		.compatible = "samsung,exynos5515-acpm-ipc",
+		.data = &acpm_exynos5515,
+	},
 	{},
 };
-MODULE_DEVICE_TABLE(of, acpm_match);
+/*
+ * Bring-up: no MODULE_DEVICE_TABLE() on purpose, so that udev/mdev cannot
+ * load the module by itself at boot. Restore it once the PMIC is trusted.
+ */
 
 static struct platform_driver acpm_driver = {
 	.probe	= acpm_probe,
