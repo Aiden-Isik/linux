@@ -45,6 +45,8 @@ struct e5515_dsim {
 
 /* e5515_dsim.c */
 extern struct platform_driver e5515_dsim_driver;
+int e5515_hold_bus_clock(struct device *dev);
+bool e5515_dsim_link_is_up(struct drm_bridge *bridge);
 
 /* e5515_drm.c */
 extern struct platform_driver e5515_decon_driver;

@@ -21,6 +21,9 @@
 		      <0x13861000 0x10>;
 		reg-names = "dsim", "dphy", "sysreg";
 		interrupts = <GIC_SPI 115 IRQ_TYPE_LEVEL_HIGH>;
+		/* also needed for register access */
+		clocks = <&cmu_top CLK_GOUT_CMU_DPU_BUS>;
+		clock-names = "aclk";
 		/* MIPI_PHY_CONTROL isolation at PMU + 0x714 */
 		samsung,pmu-syscon = <&pmu_system_controller>;
 		#address-cells = <1>;
