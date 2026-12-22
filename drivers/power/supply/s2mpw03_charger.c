@@ -23,8 +23,8 @@
  * EN_CHG is switched off
  *   - when a status register, the battery voltage or the battery temperature
  *     cannot be read or makes no sense, or no battery is detected,
- *   - below 15 or above 42 degrees Celsius (range of the full charge current
- *     in the stock device tree),
+ *   - below 15 degrees Celsius, or above temp_pause (default 43.5) until it
+ *     is down to temp_resume (default 41.5),
  *   - after 10 minutes, if there is no temperature sensor, its driver is not
  *     loaded or its value has never changed: latched until the charger input
  *     goes away,
@@ -69,6 +69,7 @@
 #include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
@@ -86,6 +87,54 @@ MODULE_PARM_DESC(manage, "Supervise charging: enforce the caps, stop on doubt (d
 static bool enable;
 module_param(enable, bool, 0444);
 MODULE_PARM_DESC(enable, "With manage=1, also enable charging if the bootloader left it off (default: 0)");
+
+/* In 1/10 degrees. The highest pause limit stays 1 degree below 45. */
+#define S2MPW03C_PAUSE_MAX		440
+#define S2MPW03C_RESUME_MIN		200
+#define S2MPW03C_PAUSE_DIFF_MIN		10
+#define S2MPW03C_PAUSE_DEFAULT		435
+#define S2MPW03C_RESUME_DEFAULT		415
+
+static int temp_pause = S2MPW03C_PAUSE_DEFAULT;
+static int temp_resume = S2MPW03C_RESUME_DEFAULT;
+static bool temp_limits_set;	/* checked at probe, from then on at every write */
+
+static bool s2mpw03c_temp_limits_ok(int pause, int resume)
+{
+	return pause <= S2MPW03C_PAUSE_MAX && resume >= S2MPW03C_RESUME_MIN &&
+	       resume <= pause - S2MPW03C_PAUSE_DIFF_MIN;
+}
+
+/*
+ * Both limits have to fit together. When the module is loaded they come one
+ * after the other, so probe looks at them. Called with the parameter lock.
+ */
+static int s2mpw03c_set_temp_limit(const char *val, const struct kernel_param *kp)
+{
+	int ret, new;
+
+	ret = kstrtoint(val, 0, &new);
+	if (ret)
+		return ret;
+	if (temp_limits_set &&
+	    !(kp->arg == &temp_pause ? s2mpw03c_temp_limits_ok(new, temp_resume) :
+				       s2mpw03c_temp_limits_ok(temp_pause, new)))
+		return -EINVAL;
+	WRITE_ONCE(*(int *)kp->arg, new);
+	return 0;
+}
+
+static const struct kernel_param_ops s2mpw03c_temp_limit_ops = {
+	.set = s2mpw03c_set_temp_limit,
+	.get = param_get_int,
+};
+
+module_param_cb(temp_pause, &s2mpw03c_temp_limit_ops, &temp_pause, 0644);
+__MODULE_PARM_TYPE(temp_pause, "int");
+MODULE_PARM_DESC(temp_pause, "With manage=1, stop charging above this battery temperature in 0.1 C (default: 435, at most 440)");
+module_param_cb(temp_resume, &s2mpw03c_temp_limit_ops, &temp_resume, 0644);
+__MODULE_PARM_TYPE(temp_resume, "int");
+MODULE_PARM_DESC(temp_resume, "... and go on at this one (default: 415, 200 up to 10 below temp_pause)");
 
 /* CHG block registers */
 #define S2MPW03C_REG_STATUS1		0x08
@@ -133,13 +182,11 @@ MODULE_PARM_DESC(enable, "With manage=1, also enable charging if the bootloader 
 #define S2MPW03C_CC_CAP_MAX_UA		240000
 
 /*
- * In 1/1000 degrees. Stock normal range is 15 .. 42 degrees, resume 2/3 degrees
- * inside of it. No battery changes by more than STEP_MAX within one poll.
+ * In 1/1000 degrees. Stock normal range is 15 .. 42 degrees; for the upper end
+ * see temp_pause. No battery changes by more than STEP_MAX within one poll.
  */
 #define S2MPW03C_TEMP_MIN		15000
 #define S2MPW03C_TEMP_MIN_RESUME	17000
-#define S2MPW03C_TEMP_MAX		42000
-#define S2MPW03C_TEMP_MAX_RESUME	39000
 #define S2MPW03C_TEMP_STEP_MAX		10000
 
 /* outside of this the reading (or the battery) is broken; stock cisd: 4450 */
@@ -453,8 +500,8 @@ static enum s2mpw03c_stop s2mpw03c_check(struct s2mpw03_charger *chg, const u8 *
 		if (chg->temp < (chg->stop == STOP_COLD ? S2MPW03C_TEMP_MIN_RESUME :
 							  S2MPW03C_TEMP_MIN))
 			return STOP_COLD;
-		if (chg->temp > (chg->stop == STOP_HOT ? S2MPW03C_TEMP_MAX_RESUME :
-							 S2MPW03C_TEMP_MAX))
+		if (chg->temp > 100 * (chg->stop == STOP_HOT ? READ_ONCE(temp_resume) :
+							       READ_ONCE(temp_pause)))
 			return STOP_HOT;
 	}
 
@@ -816,6 +863,21 @@ static u32 s2mpw03c_cap(struct device *dev, const char *prop, u32 def, u32 min, 
 	return v;
 }
 
+/* Wrong limits must not keep the driver from watching the charger. */
+static void s2mpw03c_check_temp_limits(struct device *dev)
+{
+	kernel_param_lock(THIS_MODULE);
+	if (!s2mpw03c_temp_limits_ok(temp_pause, temp_resume)) {
+		dev_err(dev, "temp_pause=%d temp_resume=%d refused, using %d and %d\n",
+			temp_pause, temp_resume, S2MPW03C_PAUSE_DEFAULT,
+			S2MPW03C_RESUME_DEFAULT);
+		temp_pause = S2MPW03C_PAUSE_DEFAULT;
+		temp_resume = S2MPW03C_RESUME_DEFAULT;
+	}
+	temp_limits_set = true;
+	kernel_param_unlock(THIS_MODULE);
+}
+
 static int s2mpw03c_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -835,6 +897,7 @@ static int s2mpw03c_probe(struct platform_device *pdev)
 	if (!chg->chg || !chg->pmic || !chg->fg)
 		return dev_err_probe(dev, -ENODEV, "parent has no regmap\n");
 
+	s2mpw03c_check_temp_limits(dev);
 	ret = s2mpw03c_get_temp_chan(chg);
 	if (ret)
 		return dev_err_probe(dev, ret, "battery temperature sensor\n");
@@ -864,8 +927,9 @@ static int s2mpw03c_probe(struct platform_device *pdev)
 		 SNAP(snap, S2MPW03C_REG_STATUS2) & STATUS2_DET_BAT ? "" : "NOT ");
 	dev_info(dev, "regs 08: %*ph\n", 8, snap);
 	dev_info(dev, "regs 10: %*ph\n", 8, snap + 8);
-	dev_info(dev, "mode: %s, caps %u uV %u uA\n",
-		 manage ? "MANAGE" : "monitor only", chg->cv_cap_uv, chg->cc_cap_ua);
+	dev_info(dev, "mode: %s, caps %u uV %u uA, pause at %d, resume at %d (0.1 C)\n",
+		 manage ? "MANAGE" : "monitor only", chg->cv_cap_uv, chg->cc_cap_ua,
+		 temp_pause, temp_resume);
 
 	/* Is writing allowed? Find out now, not when charging has to stop. */
 	if (manage) {
