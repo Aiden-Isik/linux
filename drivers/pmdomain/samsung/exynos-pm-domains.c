@@ -214,13 +214,14 @@ static int exynos_pd_probe(struct platform_device *pdev)
 	if (pm_domain_cfg->keep_on_default && !allow_off) {
 		if (!on) {
 			/*
-			 * Carry on even if the status bit did not follow: a
-			 * failed probe would leave the CMU behind this domain
-			 * deferred forever, and its probe is __init.
+			 * Give up if the status bit does not follow: an access
+			 * to the CMU behind a domain that is off hangs the bus.
 			 */
-			if (exynos_pd_power_on(&pd->pd))
-				dev_err(dev, "%s: power on timed out\n",
-					pd->pd.name);
+			ret = exynos_pd_power_on(&pd->pd);
+			if (ret) {
+				iounmap(pd->base);
+				return ret;
+			}
 			on = 1;
 		}
 		pd->pd.flags |= GENPD_FLAG_ALWAYS_ON;
