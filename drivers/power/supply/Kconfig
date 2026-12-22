@@ -633,6 +633,7 @@ config CHARGER_MAX77650
 config CHARGER_S2MPW03
 	tristate "Samsung S2MPW03 charger"
 	depends on MFD_S2MPW03
+	depends on IIO
 	help
 	  Battery charger of the Samsung S2MPW03 PMIC (Galaxy Watch4/FE).
 

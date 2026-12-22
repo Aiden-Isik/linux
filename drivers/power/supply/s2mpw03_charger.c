@@ -21,11 +21,12 @@
  *                                 charge current, only to lower it to the cap
  *   CTRL1 0x0c bit7               EN_CHG
  * EN_CHG is switched off
- *   - when a status register, the gauge voltage or the gauge temperature
+ *   - when a status register, the battery voltage or the battery temperature
  *     cannot be read or makes no sense, or no battery is detected,
  *   - below 15 or above 42 degrees Celsius (range of the full charge current
- *     in the stock device tree; the gauge measures its own temperature, the
- *     thermistor at the cell hangs off the SoC ADC and is not read here),
+ *     in the stock device tree),
+ *   - after 10 minutes, if there is no temperature sensor or its value has
+ *     never changed: latched until the charger input goes away,
  *   - when the charger's or the software's safety timer expired, or a
  *     register did not take the value written: latched until the charger
  *     input goes away,
@@ -33,6 +34,11 @@
  *     on again when the battery fell 100 mV below the float voltage,
  *   - on request, "inhibit-charge" in charge_behaviour, until "auto" or until
  *     the charger input goes away.
+ *
+ * The temperature comes from the thermistor at the cell, IIO channel
+ * "battery-temp". The gauge has a temperature register too, but on the watch it
+ * always reads 25 degrees, and the stock kernel does not use it either.
+ *
  * EN_CHG is switched on only to end one of these pauses. A charger the
  * bootloader left disabled stays disabled, unless enable=1. When the driver
  * goes (module removal, restart, power off) in a pause, it checks all of this
@@ -41,6 +47,9 @@
  *
  * Never written: watchdog, top-off timer, manual reset, input voltage
  * regulation, top-off current, IN2BAT, ship mode, OTP and trim registers.
+ *
+ * charge_behaviour is readable only while the driver is able to stop charging.
+ * It writes EN_CHG once when it is loaded, with the value it has, to find out.
  *
  * With read_only=1 in the s2mpw03-acpm module, manage=1 is a dry run: the
  * core logs and refuses the writes. With chg_switch=1 there, EN_CHG alone can
@@ -51,8 +60,10 @@
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/device.h>
+#include <linux/iio/consumer.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/math.h>
 #include <linux/mfd/s2mpw03.h>
 #include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
@@ -105,9 +116,8 @@ MODULE_PARM_DESC(enable, "With manage=1, also enable charging if the bootloader 
 #define STATUS3_CV_OK			BIT(6)
 #define CTRL1_EN_CHG			S2MPW03_CHG_CTRL1_EN_CHG
 
-/* FG block registers read for the supervision */
+/* FG block register read for the supervision */
 #define S2MPW03C_FG_REG_RVBAT		0x04
-#define S2MPW03C_FG_REG_RTEMP		0x0a
 
 /*
  * Caps. The stock device tree has a float voltage of 4420 mV for a new cell
@@ -121,11 +131,15 @@ MODULE_PARM_DESC(enable, "With manage=1, also enable charging if the bootloader 
 #define S2MPW03C_CV_CAP_MAX_UV		4420000
 #define S2MPW03C_CC_CAP_MAX_UA		240000
 
-/* stock normal range is 15 .. 42 degrees, resume 2/3 degrees inside of it */
-#define S2MPW03C_TEMP_MIN		15
-#define S2MPW03C_TEMP_MIN_RESUME	17
-#define S2MPW03C_TEMP_MAX		42
-#define S2MPW03C_TEMP_MAX_RESUME	39
+/*
+ * In 1/1000 degrees. Stock normal range is 15 .. 42 degrees, resume 2/3 degrees
+ * inside of it. No battery changes by more than STEP_MAX within one poll.
+ */
+#define S2MPW03C_TEMP_MIN		15000
+#define S2MPW03C_TEMP_MIN_RESUME	17000
+#define S2MPW03C_TEMP_MAX		42000
+#define S2MPW03C_TEMP_MAX_RESUME	39000
+#define S2MPW03C_TEMP_STEP_MAX		10000
 
 /* outside of this the reading (or the battery) is broken; stock cisd: 4450 */
 #define S2MPW03C_VBAT_MIN_UV		2500000
@@ -133,6 +147,7 @@ MODULE_PARM_DESC(enable, "With manage=1, also enable charging if the bootloader 
 
 #define S2MPW03C_CHG_TIME_S		12600	/* stock expired_time */
 #define S2MPW03C_RECHG_TIME_S		7500	/* stock recharging time */
+#define S2MPW03C_NO_TEMP_TIME_S		600	/* without a working sensor */
 #define S2MPW03C_TOPOFF_TIME_S		480	/* stock second full stage */
 #define S2MPW03C_RECHG_DROP_UV		100000	/* stock 4420 -> 4320 */
 #define S2MPW03C_HOLD_S			60	/* pause at least this long */
@@ -147,12 +162,14 @@ enum s2mpw03c_stop {
 	STOP_READ,
 	STOP_NO_BATTERY,
 	STOP_VBAT,
+	STOP_TEMP,
 	STOP_COLD,
 	STOP_HOT,
 	/* latched until the input goes away */
 	STOP_LATCHED,
 	STOP_HW_TIMER = STOP_LATCHED,
 	STOP_SW_TIMER,
+	STOP_NO_TEMP,
 	STOP_VERIFY,
 };
 
@@ -163,10 +180,12 @@ static const char * const s2mpw03c_stop_name[] = {
 	[STOP_READ] = "registers unreadable",
 	[STOP_NO_BATTERY] = "no battery detected",
 	[STOP_VBAT] = "battery voltage out of range",
+	[STOP_TEMP] = "battery temperature unreadable",
 	[STOP_COLD] = "too cold",
 	[STOP_HOT] = "too hot",
 	[STOP_HW_TIMER] = "charger safety timer expired",
 	[STOP_SW_TIMER] = "software safety timer expired",
+	[STOP_NO_TEMP] = "time limit without a working temperature sensor",
 	[STOP_VERIFY] = "register did not take the value",
 };
 
@@ -175,6 +194,7 @@ struct s2mpw03_charger {
 	struct regmap *chg;
 	struct regmap *pmic;
 	struct regmap *fg;
+	struct iio_channel *temp_chan;	/* NULL: no sensor */
 	struct power_supply *psy;
 	struct delayed_work work;
 	struct mutex lock;		/* everything below */
@@ -190,6 +210,12 @@ struct s2mpw03_charger {
 	int status;
 	int health;
 	int charge_type;
+
+	/* battery temperature, 1/1000 degrees */
+	int temp;
+	bool temp_seen;			/* there is a last value */
+	bool temp_ok;			/* and it is a good one, from this poll */
+	bool temp_moves;		/* not stuck at one value */
 
 	/* supervision */
 	bool boot_en_chg;		/* EN_CHG as the bootloader left it */
@@ -215,6 +241,40 @@ static int s2mpw03c_read_result(struct s2mpw03_charger *chg, int ret)
 	if (ret)
 		chg->read_failed = true;
 	return ret;
+}
+
+/*
+ * A sensor that always has the same value proves nothing, so remember whether
+ * it ever changed. A jump is taken for an error once, the next value counts.
+ */
+static void s2mpw03c_read_temp(struct s2mpw03_charger *chg)
+{
+	bool was_ok = chg->temp_ok || !chg->temp_seen;
+	int ret, temp, step;
+
+	if (!chg->temp_chan)
+		return;
+
+	ret = iio_read_channel_processed(chg->temp_chan, &temp);
+	if (ret < 0) {
+		if (was_ok)
+			dev_err(chg->dev, "battery temperature unreadable: %d\n", ret);
+		chg->temp_ok = false;
+		chg->temp_seen = true;
+		return;
+	}
+
+	step = chg->temp_ok ? temp - chg->temp : 0;
+	chg->temp = temp;
+	chg->temp_seen = true;
+	chg->temp_ok = abs(step) <= S2MPW03C_TEMP_STEP_MAX;
+	if (!chg->temp_ok)
+		dev_warn(chg->dev, "battery temperature jumped by %d to %d mC\n",
+			 step, temp);
+	else if (step && !chg->temp_moves) {
+		dev_info(chg->dev, "battery temperature sensor works, %d mC\n", temp);
+		chg->temp_moves = true;
+	}
 }
 
 static int s2mpw03c_read_snap(struct s2mpw03_charger *chg, u8 *snap)
@@ -348,27 +408,31 @@ static bool s2mpw03c_topoff(const u8 *snap)
 /* Is there a reason not to charge right now? */
 static enum s2mpw03c_stop s2mpw03c_check(struct s2mpw03_charger *chg, const u8 *snap)
 {
-	unsigned int raw_temp;
-	int temp, vbat;
+	unsigned int limit = chg->chg_time_s;
+	int vbat;
 	u8 v[2];
 
 	if (chg->stop >= STOP_LATCHED)
 		return chg->stop;
 
-	if (regmap_read(chg->fg, S2MPW03C_FG_REG_RTEMP, &raw_temp) ||
-	    regmap_bulk_read(chg->fg, S2MPW03C_FG_REG_RVBAT, v, sizeof(v)))
+	if (regmap_bulk_read(chg->fg, S2MPW03C_FG_REG_RVBAT, v, sizeof(v)))
 		return STOP_READ;
-	temp = s2mpw03_temp_c(raw_temp);
 	vbat = s2mpw03_volt_uv(v[0] | v[1] << 8);
 
 	if (!(SNAP(snap, S2MPW03C_REG_STATUS2) & STATUS2_DET_BAT))
 		return STOP_NO_BATTERY;
 	if (vbat < S2MPW03C_VBAT_MIN_UV || vbat > S2MPW03C_VBAT_MAX_UV)
 		return STOP_VBAT;
-	if (temp < (chg->stop == STOP_COLD ? S2MPW03C_TEMP_MIN_RESUME : S2MPW03C_TEMP_MIN))
-		return STOP_COLD;
-	if (temp > (chg->stop == STOP_HOT ? S2MPW03C_TEMP_MAX_RESUME : S2MPW03C_TEMP_MAX))
-		return STOP_HOT;
+	if (chg->temp_chan) {
+		if (!chg->temp_ok)
+			return STOP_TEMP;
+		if (chg->temp < (chg->stop == STOP_COLD ? S2MPW03C_TEMP_MIN_RESUME :
+							  S2MPW03C_TEMP_MIN))
+			return STOP_COLD;
+		if (chg->temp > (chg->stop == STOP_HOT ? S2MPW03C_TEMP_MAX_RESUME :
+							 S2MPW03C_TEMP_MAX))
+			return STOP_HOT;
+	}
 
 	if (SNAP(snap, S2MPW03C_REG_STATUS2) & STATUS2_TMROUT)
 		return STOP_HW_TIMER;
@@ -381,8 +445,10 @@ static enum s2mpw03c_stop s2mpw03c_check(struct s2mpw03_charger *chg, const u8 *
 		       STOP_FULL : STOP_NONE;
 
 	if (SNAP(snap, S2MPW03C_REG_CTRL1) & CTRL1_EN_CHG) {
-		if (s2mpw03c_expired(chg->chg_since, chg->chg_time_s))
-			return STOP_SW_TIMER;
+		if (!chg->temp_moves)
+			limit = min(limit, S2MPW03C_NO_TEMP_TIME_S);
+		if (s2mpw03c_expired(chg->chg_since, limit))
+			return chg->temp_moves ? STOP_SW_TIMER : STOP_NO_TEMP;
 
 		if (s2mpw03c_topoff(snap)) {
 			if (!chg->topoff)
@@ -525,6 +591,7 @@ static bool s2mpw03c_update(struct s2mpw03_charger *chg)
 	old_health = chg->health;
 	old_type = chg->charge_type;
 
+	s2mpw03c_read_temp(chg);
 	if (s2mpw03c_read_snap(chg, snap) ||
 	    s2mpw03c_read_result(chg, regmap_read(chg->pmic, S2MPW03_PMIC_REG_STATUS1,
 						  &pmic_sts1))) {
@@ -536,8 +603,12 @@ static bool s2mpw03c_update(struct s2mpw03_charger *chg)
 	}
 	chg->read_failed = false;
 
-	input = (SNAP(snap, S2MPW03C_REG_STATUS1) & STATUS1_ACOK) &&
-		!(pmic_sts1 & S2MPW03_STATUS1_ACOKB);
+	/*
+	 * It is not known if ACOK stays on without EN_CHG. In a pause trust the
+	 * PMIC alone, or the pause would end itself and nothing would resume.
+	 */
+	input = !(pmic_sts1 & S2MPW03_STATUS1_ACOKB) &&
+		(chg->paused || (SNAP(snap, S2MPW03C_REG_STATUS1) & STATUS1_ACOK));
 
 	if (input != old_input) {
 		s2mpw03c_new_charge(chg, S2MPW03C_CHG_TIME_S);
@@ -592,6 +663,7 @@ static const enum power_supply_property s2mpw03c_props[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
+	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_MODEL_NAME,
 	POWER_SUPPLY_PROP_MANUFACTURER,
 };
@@ -621,6 +693,15 @@ static int s2mpw03c_get_property(struct power_supply *psy,
 	}
 
 	guard(mutex)(&chg->lock);
+	/* the wireless receiver driver relies on this: readable = supervised */
+	if (psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR && (!manage || chg->dry_run))
+		return -ENODATA;
+	if (psp == POWER_SUPPLY_PROP_TEMP) {
+		if (!chg->temp_ok)
+			return -ENODATA;
+		val->intval = chg->temp / 100;
+		return 0;
+	}
 	if (!chg->valid)
 		return -ENODATA;
 
@@ -666,6 +747,10 @@ static int s2mpw03c_set_property(struct power_supply *psy,
 		return -EINVAL;
 	if (!manage)
 		return -EOPNOTSUPP;
+	/* the core lets the behaviours through that we did not announce */
+	if (val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+	    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+		return -EINVAL;
 
 	scoped_guard(mutex, &chg->lock)
 		chg->inhibit = val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
@@ -726,6 +811,13 @@ static int s2mpw03c_probe(struct platform_device *pdev)
 	if (!chg->chg || !chg->pmic || !chg->fg)
 		return dev_err_probe(dev, -ENODEV, "parent has no regmap\n");
 
+	chg->temp_chan = devm_iio_channel_get(dev, "battery-temp");
+	if (PTR_ERR(chg->temp_chan) == -ENODEV)
+		chg->temp_chan = NULL;
+	if (IS_ERR(chg->temp_chan))
+		return dev_err_probe(dev, PTR_ERR(chg->temp_chan),
+				     "battery temperature sensor\n");
+
 	ret = devm_mutex_init(dev, &chg->lock);
 	if (ret)
 		return ret;
@@ -753,6 +845,18 @@ static int s2mpw03c_probe(struct platform_device *pdev)
 	dev_info(dev, "regs 10: %*ph\n", 8, snap + 8);
 	dev_info(dev, "mode: %s, caps %u uV %u uA\n",
 		 manage ? "MANAGE" : "monitor only", chg->cv_cap_uv, chg->cc_cap_ua);
+
+	/* Is writing allowed? Find out now, not when charging has to stop. */
+	if (manage) {
+		ret = s2mpw03c_set(chg, S2MPW03C_REG_CTRL1, CTRL1_EN_CHG,
+				   chg->boot_en_chg ? CTRL1_EN_CHG : 0);
+		if (ret)
+			return dev_err_probe(dev, ret, "charging cannot be controlled\n");
+	}
+
+	if (!chg->temp_chan)
+		dev_warn(dev, "no battery temperature sensor%s\n",
+			 manage ? ", charging is limited to 10 minutes" : "");
 
 	INIT_DELAYED_WORK(&chg->work, s2mpw03c_work);
 
@@ -786,6 +890,7 @@ static void s2mpw03c_remove(struct platform_device *pdev)
 	guard(mutex)(&chg->lock);
 	if (!chg->paused || !(chg->boot_en_chg || enable))
 		return;
+	s2mpw03c_read_temp(chg);
 	stop = s2mpw03c_read_snap(chg, snap) ? STOP_READ : s2mpw03c_check(chg, snap);
 	if (stop > STOP_USER)
 		dev_warn(chg->dev, "charging stays off: %s\n", s2mpw03c_stop_name[stop]);

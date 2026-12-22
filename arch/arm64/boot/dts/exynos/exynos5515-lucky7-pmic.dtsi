@@ -29,7 +29,7 @@
 				/* s2mpw03mfd@1f; not used by the driver yet */
 				interrupts = <GIC_SPI 1 IRQ_TYPE_LEVEL_HIGH>;
 
-				charger {
+				s2mpw03_charger: charger {
 					compatible = "samsung,s2mpw03-charger";
 					/*
 					 * What the bootloader sets, so that

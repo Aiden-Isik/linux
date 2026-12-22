@@ -56,7 +56,6 @@
 #define S2MPW03F_REG_RVBAT		0x04
 #define S2MPW03F_REG_ROCV		0x06
 #define S2MPW03F_REG_RSOC		0x08
-#define S2MPW03F_REG_RTEMP		0x0a
 #define S2MPW03F_REG_CURR		0x1a
 
 /* CHG block */
@@ -116,7 +115,6 @@ struct s2mpw03_fuelgauge {
 	unsigned int errors;	/* failed polls in a row */
 	int vbat_uv;
 	int ocv_uv;
-	int temp_c;		/* of the gauge, not of the cell */
 	bool present;
 	bool curr_valid;
 	bool curr_refused;	/* the core does not let us select the current */
@@ -216,18 +214,16 @@ static int s2mpw03_fg_read_curr(struct s2mpw03_fuelgauge *fg)
 	return 0;
 }
 
-/* VBAT, OCV, temperature, battery detection and current; lock held */
+/* VBAT, OCV, battery detection and current; lock held */
 static int s2mpw03_fg_read_raw(struct s2mpw03_fuelgauge *fg)
 {
-	unsigned int temp, sts2;
+	unsigned int sts2;
 	u16 vbat, ocv;
 	int ret;
 
 	ret = s2mpw03_fg_read_word(fg, S2MPW03F_REG_RVBAT, &vbat);
 	if (!ret)
 		ret = s2mpw03_fg_read_word(fg, S2MPW03F_REG_ROCV, &ocv);
-	if (!ret)
-		ret = s2mpw03_fg_read(fg, S2MPW03F_REG_RTEMP, &temp);
 	if (!ret)
 		ret = regmap_read(fg->chg, S2MPW03F_CHG_REG_STATUS2, &sts2);
 	if (!ret)
@@ -246,7 +242,6 @@ static int s2mpw03_fg_read_raw(struct s2mpw03_fuelgauge *fg)
 	fg->errors = 0;
 	fg->vbat_uv = s2mpw03_volt_uv(vbat);
 	fg->ocv_uv = s2mpw03_volt_uv(ocv);
-	fg->temp_c = s2mpw03_temp_c(temp);
 	fg->present = sts2 & S2MPW03F_CHG_DET_BAT;
 	fg->raw_time = jiffies;
 	fg->raw_valid = true;
@@ -580,7 +575,6 @@ static const enum power_supply_property s2mpw03_fg_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_OCV,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_AVG,
-	POWER_SUPPLY_PROP_TEMP_AMBIENT,
 	POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_SCOPE,
@@ -629,13 +623,10 @@ static int s2mpw03_fg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-	case POWER_SUPPLY_PROP_TEMP_AMBIENT:
 	case POWER_SUPPLY_PROP_PRESENT:
 		s2mpw03_fg_refresh_raw(fg);
 		if (!fg->raw_valid)
 			ret = -ENODATA;
-		else if (psp == POWER_SUPPLY_PROP_TEMP_AMBIENT)
-			val->intval = fg->temp_c * 10;
 		else if (psp == POWER_SUPPLY_PROP_PRESENT)
 			val->intval = fg->present;
 		else if (psp == POWER_SUPPLY_PROP_VOLTAGE_NOW)
@@ -768,9 +759,9 @@ static int s2mpw03_fg_probe(struct platform_device *pdev)
 			s2mpw03_fg_calculate_dynamic_scale(fg, raw_soc, 100, false);
 	}
 	s2mpw03_fg_poll(fg, chg_status);
-	dev_info(dev, "vbat %d uV, ocv %d uV, current %d uA (%svalid), %d C, raw soc %d.%02d %%, capacity %d %% (max %d), design %u uAh\n",
+	dev_info(dev, "vbat %d uV, ocv %d uV, current %d uA (%svalid), raw soc %d.%02d %%, capacity %d %% (max %d), design %u uAh\n",
 		 fg->vbat_uv, fg->ocv_uv, fg->curr_ua, fg->curr_valid ? "" : "not ",
-		 fg->temp_c, fg->rawsoc / 100, abs(fg->rawsoc % 100),
+		 fg->rawsoc / 100, abs(fg->rawsoc % 100),
 		 fg->capacity_old, fg->capacity_max, fg->design_uah);
 	mutex_unlock(&fg->lock);
 
