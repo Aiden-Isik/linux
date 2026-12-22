@@ -23,9 +23,10 @@
  *   ssp-hrm       in_intensity_heartrate_raw  (beats per minute)
  *
  * Reading a *_raw attribute switches the sensor on in the hub and waits up to
- * 1.5 s for its first sample (not for the heart rate, which reads as the last
- * one known, possibly 0); a sensor nobody read for ssp_iio_idle_ms is switched
- * off again. The hub's scontext
+ * 1.5 s for its first good sample (not for the heart rate, which reads as the
+ * last one known, possibly 0); a sensor nobody read for ssp_iio_idle_ms is
+ * switched off again. A value is never older than 1.5 s, except the light,
+ * which the hub reports only when it changes. The hub's scontext
  * (Samsung library) channel and the HAL file manager are not exposed; the
  * file manager reads calibration files directly instead (see below).
  */
@@ -63,7 +64,22 @@ struct ssp_iio_desc {
 	int num_channels;
 	int scale_int;
 	int scale_nano;
+	unsigned int settle_ms;		/* values are not good before */
 };
+
+#define SSP_IIO_TIMEOUT_MS	1500
+#define SSP_PRESSURE_MIN	(260 * 4096)	/* range of the LPS22 */
+#define SSP_PRESSURE_MAX	(1260 * 4096)
+
+/* per sensor type, outlives the IIO devices: samples come at any time */
+struct ssp_iio_state {
+	unsigned long since;		/* switched on, jiffies */
+	unsigned long last;		/* last good sample, jiffies */
+	unsigned int bad;		/* samples dropped since then */
+	bool valid;
+};
+
+static struct ssp_iio_state ssp_iio_states[SENSOR_MAX];
 
 struct ssp_iio_priv {
 	struct ssp_data *data;
@@ -122,7 +138,7 @@ static const struct iio_chan_spec ssp_hrm_channels[] = {
 
 /*
  * Scales. TODO verify on the watch: accelerometer 4096 LSB/g is the
- * factory driver's MAX_ACCEL_1G; gyroscope assumed at +-2000 dps
+ * factory driver's MAX_ACCEL_1G (9.7 m/s^2 seen); gyroscope assumed at +-2000 dps
  * (16.4 LSB/dps, Samsung's watch HALs use 2000/32768 dps/LSB); compass
  * assumed in AK09918 units (0.15 uT/LSB); pressure LPS2x 4096 LSB/hPa.
  */
@@ -130,11 +146,13 @@ static const struct ssp_iio_desc ssp_iio_descs[] = {
 	{ "ssp-accel", ACCELEROMETER_SENSOR, ssp_accel_channels,
 	  ARRAY_SIZE(ssp_accel_channels), 0, 2394202 },	/* 9.80665/4096 */
 	{ "ssp-gyro", GYROSCOPE_SENSOR, ssp_gyro_channels,
-	  ARRAY_SIZE(ssp_gyro_channels), 0, 1065264 },	/* pi/180/16.384 */
+	  ARRAY_SIZE(ssp_gyro_channels), 0, 1065264,	/* pi/180/16.384 */
+	  400 },	/* up to 0.5 rad/s at rest right after the start */
 	{ "ssp-magn", GEOMAGNETIC_CALIB_SENSOR, ssp_magn_channels,
 	  ARRAY_SIZE(ssp_magn_channels), 0, 1500000 },	/* 0.15 uT */
 	{ "ssp-light", LIGHT_SENSOR, ssp_light_channels,
-	  ARRAY_SIZE(ssp_light_channels), 1, 0 },
+	  ARRAY_SIZE(ssp_light_channels), 1, 0,
+	  600 },	/* 0 until the first conversion is done */
 	{ "ssp-pressure", PRESSURE_SENSOR, ssp_pressure_channels,
 	  ARRAY_SIZE(ssp_pressure_channels), 0, 24414 },	/* 1/40960 kPa */
 	{ "ssp-hrm", HRM_LIB_SENSOR, ssp_hrm_channels,
@@ -153,8 +171,13 @@ static int ssp_iio_set_enable(struct ssp_iio_priv *priv, bool on)
 	if (priv->on == on)
 		return 0;
 
-	if (on)
+	if (on) {
 		data->reportedData[type] = false;
+		ssp_iio_states[type].bad = 0;
+		ssp_iio_states[type].since = jiffies;
+		/* .since before .valid, for ssp_iio_ready() */
+		smp_store_release(&ssp_iio_states[type].valid, false);
+	}
 	ret = ssp_enable_sensor_type(data, type, on,
 				     (int64_t)ssp_iio_delay_ms * NSEC_PER_MSEC);
 	if (ret) {
@@ -176,6 +199,23 @@ static void ssp_iio_idle_work(struct work_struct *work)
 	ssp_iio_set_enable(priv, false);
 }
 
+/* is there a sample that can be handed out? */
+static bool ssp_iio_ready(struct ssp_data *data, const struct ssp_iio_desc *desc)
+{
+	struct ssp_iio_state *st = &ssp_iio_states[desc->type];
+	unsigned long settled = st->since + msecs_to_jiffies(desc->settle_ms);
+	unsigned long last;
+
+	if (!smp_load_acquire(&st->valid))	/* pairs with ssp_iio_good_sample() */
+		return false;
+	/* on change only: in the dark there is no second sample after the 0 */
+	if (desc->type == LIGHT_SENSOR)
+		return data->lux || time_after_eq(jiffies, settled);
+	last = READ_ONCE(st->last);
+	return time_after_eq(last, settled) &&
+	       time_before(jiffies, last + msecs_to_jiffies(SSP_IIO_TIMEOUT_MS));
+}
+
 static int ssp_iio_read_raw(struct iio_dev *indio_dev,
 			    struct iio_chan_spec const *chan,
 			    int *val, int *val2, long mask)
@@ -184,6 +224,7 @@ static int ssp_iio_read_raw(struct iio_dev *indio_dev,
 	struct ssp_data *data = priv->data;
 	const struct ssp_iio_desc *desc = priv->desc;
 	struct sensor_value *v = &data->buf[desc->type];
+	bool ready;
 	int ret;
 
 	switch (mask) {
@@ -202,14 +243,15 @@ static int ssp_iio_read_raw(struct iio_dev *indio_dev,
 		if (ret)
 			return ret;
 		if (ssp_iio_idle_ms)
-			mod_delayed_work(system_wq, &priv->idle_work,
+			mod_delayed_work(system_percpu_wq, &priv->idle_work,
 					 msecs_to_jiffies(ssp_iio_idle_ms));
 	}
 
 	/* just switched on: wait for the first sample (heart rate needs longer) */
 	if (desc->type != HRM_LIB_SENSOR &&
-	    read_poll_timeout(READ_ONCE, ret, ret, 10000, 1500000, false,
-			      data->reportedData[desc->type])) {
+	    read_poll_timeout(ssp_iio_ready, ready, ready, 10000,
+			      SSP_IIO_TIMEOUT_MS * USEC_PER_MSEC, false,
+			      data, desc)) {
 		guard(mutex)(&priv->lock);
 		ssp_iio_set_enable(priv, false);	/* the next read tries again */
 		return -ETIMEDOUT;
@@ -221,6 +263,9 @@ static int ssp_iio_read_raw(struct iio_dev *indio_dev,
 		*val = chan->address == 0 ? v->x : chan->address == 1 ? v->y : v->z;
 		break;
 	case GEOMAGNETIC_CALIB_SENSOR:
+		/* HOFL bit of the AK09918: field too strong, values are wrong */
+		if (v->calib_status)
+			return -EOVERFLOW;
 		*val = v->calib_data[chan->address];
 		break;
 	case LIGHT_SENSOR:
@@ -280,6 +325,13 @@ static void report_pressure_data_iio(struct ssp_data *data, int type,
 }
 #endif
 
+static void ssp_iio_good_sample(int type)
+{
+	WRITE_ONCE(ssp_iio_states[type].last, jiffies);
+	/* the value and .last before .valid, for ssp_iio_ready() */
+	smp_store_release(&ssp_iio_states[type].valid, true);
+}
+
 void report_sensor_data(struct ssp_data *data, int type,
 			struct sensor_value *event)
 {
@@ -287,6 +339,16 @@ void report_sensor_data(struct ssp_data *data, int type,
 
 	if (!(data->info[type].enable))
 		return;
+
+	/* the hub sends zeros between the good samples */
+	if (type == PRESSURE_SENSOR &&
+	    (event->pressure[0] < SSP_PRESSURE_MIN ||
+	     event->pressure[0] > SSP_PRESSURE_MAX)) {
+		if (ssp_iio_states[type].bad++ < 3)
+			ssp_infof("pressure %d, temperature %d dropped",
+				  event->pressure[0], event->pressure[1]);
+		return;
+	}
 
 	if (type == PRESSURE_SENSOR) {
 		report_pressure_data_iio(data, type, event);
@@ -301,6 +363,7 @@ void report_sensor_data(struct ssp_data *data, int type,
 		       data->info[type].report_data_len);
 	}
 	data->buf[type].timestamp = event->timestamp;
+	ssp_iio_good_sample(type);
 
 	print_report_debug(data, event, type);
 }

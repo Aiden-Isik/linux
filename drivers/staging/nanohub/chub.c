@@ -725,9 +725,18 @@ static void contexthub_notifier_unregister(struct contexthub_notifier_block *nb)
 static int contexthub_ipc_probe(struct platform_device *pdev)
 {
 	struct contexthub_ipc_info *chub;
+	struct regulator *vdd;
 	int need_to_free = 0;
 	int ret = 0;
 	int i;
+
+	/* described but not there yet: wait for it */
+	vdd = devm_regulator_get_optional(&pdev->dev, "vdd");
+	if (IS_ERR(vdd)) {
+		if (PTR_ERR(vdd) != -ENODEV)
+			return dev_err_probe(&pdev->dev, PTR_ERR(vdd), "no sensor supply\n");
+		vdd = NULL;
+	}
 
 	chub = chub_dbg_get_memory(pdev->dev.of_node);
 	if (!chub) {
@@ -743,6 +752,8 @@ static int contexthub_ipc_probe(struct platform_device *pdev)
 	}
 
 	chub->dev = &pdev->dev;
+	chub->vdd = vdd;
+	chub->vdd_on = false;
 	dev_info(chub->dev, "%s chub probe", __func__);
 	/* parse dt and hw init */
 	ret = contexthub_dt_init(pdev, chub);
@@ -858,6 +869,11 @@ static void contexthub_ipc_remove(struct platform_device *pdev)
 	chub_wake_lock_destroy(chub->ws_reset);
 	contexthub_notifier_unregister(&chub->chub_cipc_nb);
 	platform_set_drvdata(pdev, NULL);
+}
+
+static void contexthub_ipc_shutdown(struct platform_device *pdev)
+{
+	contexthub_bootup_shutdown(platform_get_drvdata(pdev));
 }
 
 static int contexthub_alive_noirq(struct contexthub_ipc_info *ipc)
@@ -1028,6 +1044,7 @@ MODULE_DEVICE_TABLE(of, contexthub_ipc_match);
 static struct platform_driver samsung_contexthub_ipc_driver = {
 	.probe = contexthub_ipc_probe,
 	.remove = contexthub_ipc_remove,
+	.shutdown = contexthub_ipc_shutdown,
 	.driver = {
 		   .name = "nanohub-ipc",
 		   .owner = THIS_MODULE,

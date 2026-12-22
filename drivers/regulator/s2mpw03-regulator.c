@@ -171,13 +171,30 @@ static const struct regulator_desc s2mpw03_regulators[] = {
 
 static_assert(ARRAY_SIZE(s2mpw03_regulators) == S2MPW03_REGULATOR_MAX);
 
+static void s2mpw03_regulator_put_parent(void *owner)
+{
+	module_put(owner);
+}
+
 static int s2mpw03_regulator_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct regulator_config config = { };
 	struct device_node *regs_np;
+	struct module *owner;
 	struct regmap *regmap;
-	int i;
+	int i, ret;
+
+	/*
+	 * A consumer keeps this module, but nothing keeps the PMIC driver, and
+	 * without that nobody could switch a regulator off again.
+	 */
+	owner = dev->parent->driver->owner;
+	if (!try_module_get(owner))
+		return -ENODEV;
+	ret = devm_add_action_or_reset(dev, s2mpw03_regulator_put_parent, owner);
+	if (ret)
+		return ret;
 
 	regmap = dev_get_regmap(dev->parent, S2MPW03_REGMAP_PMIC);
 	if (!regmap)

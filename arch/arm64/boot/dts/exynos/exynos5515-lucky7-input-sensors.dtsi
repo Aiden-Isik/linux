@@ -136,10 +136,28 @@
 	 */
 };
 
+/*
+ * Needs s2mpw03-acpm ldo24=1. Off when Linux starts. Stock has it on all the
+ * time and names no user; without it the sensor hub finds no sensor.
+ */
+&acpm_ipc {
+	pmic {
+		regulators {
+			vdd_ldo24: ldo24 {
+				regulator-name = "vdd_ldo24";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+			};
+		};
+	};
+};
+
 &contexthub {
 	/* chub_rmem (dump buffer), lpd_rmem (low power display memory) */
 	memory-region = <&{/reserved-memory/misc-rmem-10}>,
 			<&{/reserved-memory/misc-rmem-8}>;
+	/* all sensors but the heart rate */
+	vdd-supply = <&vdd_ldo24>;
 	/*
 	 * Heart rate sensor power: Samsung's SSP driver enables
 	 * vdd_ldo21-supply (3.3 V) and vdd_ldo23-supply (1.8 V) of the PMIC
