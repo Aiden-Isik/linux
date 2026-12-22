@@ -30,12 +30,14 @@
  *     register did not take the value written: latched until the charger
  *     input goes away,
  *   - after 8 minutes of top-off at full voltage (stock second full stage);
- *     on again when the battery fell 100 mV below the float voltage.
+ *     on again when the battery fell 100 mV below the float voltage,
+ *   - on request, "inhibit-charge" in charge_behaviour, until "auto" or until
+ *     the charger input goes away.
  * EN_CHG is switched on only to end one of these pauses. A charger the
  * bootloader left disabled stays disabled, unless enable=1. When the driver
- * goes (module removal, restart, power off) while the battery is full, EN_CHG
- * is switched on again; after any other stop it stays off. After a crash in a
- * pause it is off too, and only enable=1 brings it back for sure.
+ * goes (module removal, restart, power off) in a pause, it checks all of this
+ * once more and switches EN_CHG on again unless there is a fault. After a crash
+ * in a pause it stays off, and only enable=1 brings it back for sure.
  *
  * Never written: watchdog, top-off timer, manual reset, input voltage
  * regulation, top-off current, IN2BAT, ship mode, OTP and trim registers.
@@ -140,7 +142,8 @@ MODULE_PARM_DESC(enable, "With manage=1, also enable charging if the bootloader 
 enum s2mpw03c_stop {
 	STOP_NONE,
 	STOP_FULL,
-	/* cleared when the reason is gone */
+	STOP_USER,
+	/* faults, cleared when the reason is gone */
 	STOP_READ,
 	STOP_NO_BATTERY,
 	STOP_VBAT,
@@ -156,6 +159,7 @@ enum s2mpw03c_stop {
 static const char * const s2mpw03c_stop_name[] = {
 	[STOP_NONE] = "none",
 	[STOP_FULL] = "battery full",
+	[STOP_USER] = "on request",
 	[STOP_READ] = "registers unreadable",
 	[STOP_NO_BATTERY] = "no battery detected",
 	[STOP_VBAT] = "battery voltage out of range",
@@ -191,6 +195,7 @@ struct s2mpw03_charger {
 	bool boot_en_chg;		/* EN_CHG as the bootloader left it */
 	bool paused;			/* we switched EN_CHG off */
 	unsigned long paused_since;
+	bool inhibit;			/* userspace wants a pause */
 	bool full;			/* resting after a full charge */
 	bool dry_run;			/* the core refuses to switch EN_CHG */
 	bool caps_refused;		/* ... to lower voltage and current */
@@ -368,6 +373,9 @@ static enum s2mpw03c_stop s2mpw03c_check(struct s2mpw03_charger *chg, const u8 *
 	if (SNAP(snap, S2MPW03C_REG_STATUS2) & STATUS2_TMROUT)
 		return STOP_HW_TIMER;
 
+	if (chg->inhibit)
+		return STOP_USER;
+
 	if (chg->full)
 		return vbat > s2mpw03c_snap_cv(snap) - S2MPW03C_RECHG_DROP_UV ?
 		       STOP_FULL : STOP_NONE;
@@ -533,6 +541,7 @@ static bool s2mpw03c_update(struct s2mpw03_charger *chg)
 
 	if (input != old_input) {
 		s2mpw03c_new_charge(chg, S2MPW03C_CHG_TIME_S);
+		chg->inhibit = false;
 		s2mpw03c_set_stop(chg, STOP_NONE);
 	}
 
@@ -577,6 +586,7 @@ static const enum power_supply_property s2mpw03c_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
@@ -627,6 +637,10 @@ static int s2mpw03c_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		val->intval = chg->charge_type;
 		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		val->intval = chg->inhibit ? POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+					     POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		return 0;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		val->intval = s2mpw03c_snap_cc(chg->snap);
 		return 0;
@@ -641,6 +655,30 @@ static int s2mpw03c_get_property(struct power_supply *psy,
 	}
 }
 
+/* the next poll, started here, does the rest */
+static int s2mpw03c_set_property(struct power_supply *psy,
+				 enum power_supply_property psp,
+				 const union power_supply_propval *val)
+{
+	struct s2mpw03_charger *chg = power_supply_get_drvdata(psy);
+
+	if (psp != POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
+		return -EINVAL;
+	if (!manage)
+		return -EOPNOTSUPP;
+
+	scoped_guard(mutex, &chg->lock)
+		chg->inhibit = val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+	mod_delayed_work(system_freezable_wq, &chg->work, 0);
+	return 0;
+}
+
+static int s2mpw03c_property_is_writeable(struct power_supply *psy,
+					  enum power_supply_property psp)
+{
+	return manage && psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
+}
+
 /* the gauge derives the battery status from ours */
 static char *s2mpw03c_supplied_to[] = { "battery" };
 
@@ -649,7 +687,11 @@ static const struct power_supply_desc s2mpw03c_desc = {
 	.type			= POWER_SUPPLY_TYPE_USB,
 	.properties		= s2mpw03c_props,
 	.num_properties		= ARRAY_SIZE(s2mpw03c_props),
+	.charge_behaviours	= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+				  BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
 	.get_property		= s2mpw03c_get_property,
+	.set_property		= s2mpw03c_set_property,
+	.property_is_writeable	= s2mpw03c_property_is_writeable,
 };
 
 static u32 s2mpw03c_cap(struct device *dev, const char *prop, u32 def, u32 min, u32 max)
@@ -729,21 +771,24 @@ static int s2mpw03c_probe(struct platform_device *pdev)
 /*
  * Module removal, restart and power off: nobody watches the charger from here
  * on. The next stage (bootloader, charging while off) may rely on EN_CHG, so
- * switch it on again, but do not restart a charge that was stopped for a fault.
- * Taking the watch off the charger ends the fault. The vendor driver enables
- * charging on shutdown in any case.
+ * switch it on again, but not if there is a fault. Look again: without charger
+ * input the last check can be long ago. The vendor driver enables charging on
+ * shutdown in any case.
  */
 static void s2mpw03c_remove(struct platform_device *pdev)
 {
 	struct s2mpw03_charger *chg = platform_get_drvdata(pdev);
+	u8 snap[S2MPW03C_SNAP_LEN];
+	enum s2mpw03c_stop stop;
 
-	cancel_delayed_work_sync(&chg->work);
+	/* the supply is still there and must not start it again */
+	disable_delayed_work_sync(&chg->work);
 	guard(mutex)(&chg->lock);
 	if (!chg->paused || !(chg->boot_en_chg || enable))
 		return;
-	if (chg->stop > STOP_FULL)
-		dev_warn(chg->dev, "charging stays off: %s\n",
-			 s2mpw03c_stop_name[chg->stop]);
+	stop = s2mpw03c_read_snap(chg, snap) ? STOP_READ : s2mpw03c_check(chg, snap);
+	if (stop > STOP_USER)
+		dev_warn(chg->dev, "charging stays off: %s\n", s2mpw03c_stop_name[stop]);
 	else if (!s2mpw03c_set(chg, S2MPW03C_REG_CTRL1, CTRL1_EN_CHG, CTRL1_EN_CHG))
 		dev_info(chg->dev, "charging enabled again\n");
 }
