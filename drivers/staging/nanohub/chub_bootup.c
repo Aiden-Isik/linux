@@ -448,14 +448,30 @@ int contexthub_download_cm55_image(struct contexthub_ipc_info *chub)
 	return ret;
 }
 
+/*
+ * The first two windows of the hub lead to the chip id and the PMU, both are
+ * used by the firmware. The other ones (display controller, its GPIOs,
+ * GPIO_PERI, CMU_TOP) are for the low power display firmware.
+ */
+#define BAAW_D_NEEDED	8
+static bool few_windows;
+module_param(few_windows, bool, 0444);
+MODULE_PARM_DESC(few_windows, "keep the hub away from display, GPIO and CMU_TOP registers");
+
 static int contexthub_set_baaw(struct contexthub_ipc_info *chub)
 {
 	const u32 c[4] = {
 		chub->baaw_info.baaw_c_chub_start, chub->baaw_info.baaw_c_chub_end,
 		chub->baaw_info.baaw_c_chub_remap, BAAW_RW_ACCESS_ENABLE,
 	};
-	const u32 *d = chub->baaw_info.baaw_d_chub_values;
+	const u32 *stock = chub->baaw_info.baaw_d_chub_values;
+	u32 d[ARRAY_SIZE(chub->baaw_info.baaw_d_chub_values)];
 	int ret, i, bad = 0;
+
+	/* 4 values a window: start, end, address on the bus, access */
+	for (i = 0; i < ARRAY_SIZE(d); i++)
+		d[i] = (few_windows && i >= BAAW_D_NEEDED && i % 4 == 3) ?
+			0 : stock[i];
 
 	/* tzpc setting */
 	ret = exynos_smc(SMC_CMD_CONN_IF,
@@ -469,12 +485,12 @@ static int contexthub_set_baaw(struct contexthub_ipc_info *chub)
 	for (i = 0; i < 4; i++)
 		__raw_writel(c[i], chub->baaw_c_chub + i * 4);
 	/* BAAW-D-CHUB for CHUB to access SFRs */
-	for (i = 0; i < ARRAY_SIZE(chub->baaw_info.baaw_d_chub_values) && d[i]; i++)
+	for (i = 0; i < ARRAY_SIZE(d) && (i % 4 ? stock[i - i % 4] : stock[i]); i++)
 		__raw_writel(d[i], chub->baaw_d_chub + i * 4);
 
 	for (i = 0; i < 4; i++)
 		bad += __raw_readl(chub->baaw_c_chub + i * 4) != c[i];
-	for (i = 0; i < ARRAY_SIZE(chub->baaw_info.baaw_d_chub_values) && d[i]; i++)
+	for (i = 0; i < ARRAY_SIZE(d) && (i % 4 ? stock[i - i % 4] : stock[i]); i++)
 		bad += __raw_readl(chub->baaw_d_chub + i * 4) != d[i];
 	/* not fatal: write-only registers would look like this, too */
 	nanohub_dev_info(chub->dev, "tzpc and baaw set, %d D values, %d read back differently\n",
