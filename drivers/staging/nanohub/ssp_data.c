@@ -306,6 +306,14 @@ int parse_dataframe(struct ssp_data *data,
 			}
 
 			do {
+				/* one sample and its time stamp, as get_sensordata() takes them */
+				if (iDataIdx + (iSensorData == PRESSURE_SENSOR ? 6 :
+						data->info[iSensorData].get_data_len) +
+				    TIMESTAMP_LENGTH > iLength) {
+					pr_err_ratelimited("[SSP]: %s - sample of sensor %d is cut off at %d of %d\n",
+							   __func__, iSensorData, iDataIdx, iLength);
+					return ERROR;
+				}
 				get_sensordata(data, pchRcvDataFrame, &iDataIdx, iSensorData, &sensorsdata);
 				get_timestamp(data, pchRcvDataFrame, &iDataIdx, &sensorsdata, &sensortime, iSensorData, total_cnt);
 #ifdef CONFIG_SENSORS_SSP_HALLIC_SENSOR
