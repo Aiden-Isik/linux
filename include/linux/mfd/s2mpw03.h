@@ -303,6 +303,8 @@ enum s2mpw03_regulators {
 /* RTC block */
 #define S2MPW03_RTC_REG_CTRL		0x00
 #define S2MPW03_RTC_REG_WTSR_SMPL	0x01
+#define S2MPW03_RTC_WTSR_EN		BIT(6)
+#define S2MPW03_RTC_SMPL_EN		BIT(7)
 #define S2MPW03_RTC_REG_UPDATE		0x02
 #define S2MPW03_RTC_REG_CAPSEL		0x03
 #define S2MPW03_RTC_REG_MSEC		0x04

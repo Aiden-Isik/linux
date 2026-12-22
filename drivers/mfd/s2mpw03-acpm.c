@@ -7,7 +7,8 @@
  * selects the PMIC block (top, pmic, charger, fuel gauge).
  *
  * The first bring-up on real hardware needs to be free of side effects:
- *   read_only=1   (default) only read requests are sent to the firmware.
+ *   read_only=1   (default) only read requests are sent to the firmware, with
+ *                 one exception on power off, see below.
  *                 A write is logged with its value and refused with -EPERM.
  *                 The interrupt registers cannot be read either, reading
  *                 clears them.
@@ -18,7 +19,15 @@
  *
  * The PMIC interrupt is not used: its mask registers stay as the bootloader
  * left them and the cells poll. Regulators and RTC have no cells (their vendor
- * drivers write to the PMIC at probe), the RTC block no regmap.
+ * drivers write to the PMIC at probe).
+ *
+ * SMPL (power up again after a short loss of power) and WTSR (after a watchdog
+ * reset) live in the RTC block, register 0x01. Samsung's RTC driver switches
+ * both off when the system goes down. If they stay on, the PMIC can start the
+ * system again right after a power off: the SM-R861 came back after 14 s, with
+ * WTSR as the power-on source. So clear both enable bits right before the
+ * power is cut, on power off only, not on restart. This is a PMIC write that
+ * read_only does not stop; poweroff_clear_smpl=0 does.
  *
  * Ported from Samsung's 5.15 vendor driver (drivers/mfd/samsung/pmic/
  * s2mpw03_core.c); the ACPM regmap bus follows drivers/mfd/sec-acpm.c.
@@ -32,16 +41,17 @@
 #include <linux/cleanup.h>
 #include <linux/device.h>
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
+#include <linux/jiffies.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/s2mpw03.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/string.h>
 
-#include <linux/jiffies.h>
 #define ACPM_ADDR_BITS		8
 #define ACPM_MAX_BULK_DATA	8
 
@@ -50,6 +60,8 @@
 
 /* give up on the PMIC after this many failed transfers in a row */
 #define S2MPW03_MAX_ERRORS		3
+/* with writes enabled something may depend on us: try again this often */
+#define S2MPW03_RETRY_S			10
 
 static bool read_only = true;
 module_param(read_only, bool, 0444);
@@ -60,8 +72,11 @@ module_param(fg_monout, bool, 0444);
 MODULE_PARM_DESC(fg_monout,
 		 "With read_only=1, still allow the fuel gauge monitor select 0x19[3:0] (default: 0)");
 
-/* with writes enabled something may depend on us: try again this often */
-#define S2MPW03_RETRY_S			10
+static bool poweroff_clear_smpl = true;
+module_param(poweroff_clear_smpl, bool, 0444);
+MODULE_PARM_DESC(poweroff_clear_smpl,
+		 "On power off, clear the SMPL and WTSR enable bits (RTC 0x01 [7:6]), also with read_only=1 (default: 1)");
+
 static bool dump_regs = true;
 module_param(dump_regs, bool, 0444);
 MODULE_PARM_DESC(dump_regs, "Log PMIC registers at probe (bring-up aid)");
@@ -83,9 +98,12 @@ struct s2mpw03_dev {
 	struct mutex bus_lock;		/* one PMIC transfer at a time */
 	unsigned int errors;		/* failed transfers in a row */
 	bool dead;			/* gave up, no more transfers */
+	unsigned long retry_at;		/* ... until then, if writes are enabled */
+	bool powering_off;		/* in the power off handler */
 
 	struct regmap *top;
 	struct regmap *pmic;
+	struct regmap *rtc;
 };
 
 /* ---------------------------------------------------------------------- */
@@ -100,9 +118,11 @@ struct s2mpw03_dev {
 static int s2mpw03_bus_result(struct s2mpw03_dev *s2m, int ret)
 {
 	if (!ret) {
+		if (s2m->dead)
+			dev_info(s2m->dev, "the PMIC answers again\n");
+		s2m->dead = false;
 		s2m->errors = 0;
 		return 0;
-	unsigned long retry_at;		/* ... until then, if writes are enabled */
 	}
 
 	if (!s2m->dead && ++s2m->errors >= S2MPW03_MAX_ERRORS) {
@@ -120,13 +140,21 @@ static int s2mpw03_bus_result(struct s2mpw03_dev *s2m, int ret)
 	return ret;
 }
 
+/* bus_lock held. False if this transfer may go out. */
+static bool s2mpw03_bus_dead(struct s2mpw03_dev *s2m)
+{
+	if (!s2m->dead)
+		return false;
+	if (read_only || time_before(jiffies, s2m->retry_at))
+		return true;
+	s2m->retry_at = jiffies + S2MPW03_RETRY_S * HZ;
+	return false;
+}
+
 /*
  * The INT registers (0x00-0x03 of the PMIC and charger blocks, 0x02 of the
  * gauge) are clear on read, so reading them changes the PMIC state.
  */
-		if (s2m->dead)
-			dev_info(s2m->dev, "the PMIC answers again\n");
-		s2m->dead = false;
 static bool s2mpw03_is_int_reg(u8 type, unsigned int reg)
 {
 	switch (type) {
@@ -140,17 +168,6 @@ static bool s2mpw03_is_int_reg(u8 type, unsigned int reg)
 	}
 }
 
-/* bus_lock held. False if this transfer may go out. */
-static bool s2mpw03_bus_dead(struct s2mpw03_dev *s2m)
-{
-	if (!s2m->dead)
-		return false;
-	if (read_only || time_before(jiffies, s2m->retry_at))
-		return true;
-	s2m->retry_at = jiffies + S2MPW03_RETRY_S * HZ;
-	return false;
-}
-
 static bool s2mpw03_range_has_int_reg(u8 type, unsigned int reg, size_t n)
 {
 	while (n--)
@@ -159,7 +176,16 @@ static bool s2mpw03_range_has_int_reg(u8 type, unsigned int reg, size_t n)
 	return false;
 }
 
-/* The only write that can be allowed in read-only mode, see the top comment */
+/* The two writes that can be allowed in read-only mode, see the top comment */
+static bool s2mpw03_is_smpl_clear(const struct s2mpw03_dev *s2m, u8 type,
+				  unsigned int reg, unsigned int mask,
+				  unsigned int val)
+{
+	return s2m->powering_off && type == S2MPW03_TYPE_RTC &&
+	       reg == S2MPW03_RTC_REG_WTSR_SMPL && !val &&
+	       !(mask & ~(S2MPW03_RTC_WTSR_EN | S2MPW03_RTC_SMPL_EN));
+}
+
 static bool s2mpw03_is_monout_select(u8 type, unsigned int reg, unsigned int mask)
 {
 	return type == S2MPW03_TYPE_FG && reg == S2MPW03_FG_REG_MONOUT_CFG &&
@@ -243,7 +269,8 @@ static int s2mpw03_acpm_bus_update_bits(void *context, unsigned int reg,
 	bool monout = s2mpw03_is_monout_select(ctx->type, reg, mask);
 	int ret;
 
-	if (read_only && !(fg_monout && monout)) {
+	if (read_only && !(fg_monout && monout) &&
+	    !s2mpw03_is_smpl_clear(s2m, ctx->type, reg, mask, val)) {
 		dev_info_ratelimited(s2m->dev,
 				     "read-only: not written: %s 0x%02x mask 0x%02x = 0x%02x\n",
 				     ctx->name, reg, mask, val);
@@ -291,20 +318,24 @@ static bool s2mpw03_precious_fg_int(struct device *dev, unsigned int reg)
 		.name = _name,				\
 		.reg_bits = ACPM_ADDR_BITS,		\
 		.val_bits = 8,				\
-		.max_register = 0xff,			\
 		.cache_type = REGCACHE_NONE,		\
 		__VA_ARGS__				\
 	}
 
 static const struct regmap_config s2mpw03_regmap_cfg[] = {
-	S2MPW03_REGMAP_CFG(S2MPW03_REGMAP_TOP),
-	S2MPW03_REGMAP_CFG(S2MPW03_REGMAP_PMIC, .precious_reg = s2mpw03_precious_int),
-	S2MPW03_REGMAP_CFG(S2MPW03_REGMAP_CHG, .precious_reg = s2mpw03_precious_int),
-	S2MPW03_REGMAP_CFG(S2MPW03_REGMAP_FG, .precious_reg = s2mpw03_precious_fg_int),
+	S2MPW03_REGMAP_CFG(S2MPW03_REGMAP_TOP, .max_register = 0xff),
+	S2MPW03_REGMAP_CFG(S2MPW03_REGMAP_RTC, .max_register = S2MPW03_RTC_REG_MAX),
+	S2MPW03_REGMAP_CFG(S2MPW03_REGMAP_PMIC, .max_register = 0xff,
+			   .precious_reg = s2mpw03_precious_int),
+	S2MPW03_REGMAP_CFG(S2MPW03_REGMAP_CHG, .max_register = 0xff,
+			   .precious_reg = s2mpw03_precious_int),
+	S2MPW03_REGMAP_CFG(S2MPW03_REGMAP_FG, .max_register = 0xff,
+			   .precious_reg = s2mpw03_precious_fg_int),
 };
 
 static const u8 s2mpw03_regmap_type[] = {
 	S2MPW03_TYPE_TOP,
+	S2MPW03_TYPE_RTC,
 	S2MPW03_TYPE_PMIC,
 	S2MPW03_TYPE_CHG,
 	S2MPW03_TYPE_FG,
@@ -364,6 +395,74 @@ static int s2mpw03_dump(struct s2mpw03_dev *s2m, struct regmap *map,
 	return 0;
 }
 
+/*
+ * Why the system was switched on and off the last time, and whether the PMIC
+ * may switch it on again by itself. Names from the stock device tree. Reading
+ * does not clear these; the stock kernel clears OFFSRC by writing 0, so that
+ * old bits can still be set there.
+ */
+static void s2mpw03_log_power_state(struct s2mpw03_dev *s2m)
+{
+	static const char * const on_src[8] = {
+		"PWRON", "JIGONB", "ACOKB", "MRST", "ALARM0", "ALARM1", "SMPL", "WTSR"
+	};
+	static const char * const off_src[8] = {
+		"RSVD0", "TSD", "TIMEOUT", "LDO2OK", "PWRHOLD", "WTSR_TOUT", "SMPL_TOUT", "UVLOB"
+	};
+	char on_names[64] = "", off_names[64] = "";
+	unsigned int on, off, rtc;
+	int i;
+
+	if (regmap_read(s2m->pmic, S2MPW03_PMIC_REG_PWRONSRC, &on) ||
+	    regmap_read(s2m->pmic, S2MPW03_PMIC_REG_OFFSRC, &off) ||
+	    regmap_read(s2m->rtc, S2MPW03_RTC_REG_WTSR_SMPL, &rtc)) {
+		dev_warn(s2m->dev, "power on/off state unreadable\n");
+		return;
+	}
+
+	for (i = 0; i < 8; i++) {
+		if (on & BIT(i)) {
+			strlcat(on_names, " ", sizeof(on_names));
+			strlcat(on_names, on_src[i], sizeof(on_names));
+		}
+		if (off & BIT(i)) {
+			strlcat(off_names, " ", sizeof(off_names));
+			strlcat(off_names, off_src[i], sizeof(off_names));
+		}
+	}
+	dev_info(s2m->dev, "PWRONSRC 0x%02x:%s, OFFSRC 0x%02x:%s\n", on, on_names,
+		 off, off_names);
+	dev_info(s2m->dev, "RTC 0x01 = 0x%02x: SMPL %s, WTSR %s\n", rtc,
+		 rtc & S2MPW03_RTC_SMPL_EN ? "on" : "off",
+		 rtc & S2MPW03_RTC_WTSR_EN ? "on" : "off");
+}
+
+/*
+ * The last step that may sleep before the power is cut. Drivers have been shut
+ * down already, their polling may still be there.
+ */
+static int s2mpw03_power_off_prepare(struct sys_off_data *data)
+{
+	const unsigned int mask = S2MPW03_RTC_WTSR_EN | S2MPW03_RTC_SMPL_EN;
+	struct s2mpw03_dev *s2m = data->cb_data;
+	unsigned int val;
+	int ret;
+
+	s2m->powering_off = true;
+	ret = regmap_update_bits(s2m->rtc, S2MPW03_RTC_REG_WTSR_SMPL, mask, 0);
+	if (!ret)
+		ret = regmap_read(s2m->rtc, S2MPW03_RTC_REG_WTSR_SMPL, &val);
+	s2m->powering_off = false;
+
+	if (ret)
+		dev_err(s2m->dev, "SMPL/WTSR not cleared: %d\n", ret);
+	else if (val & mask)
+		dev_err(s2m->dev, "SMPL/WTSR still on: 0x%02x\n", val);
+	else
+		dev_info(s2m->dev, "SMPL and WTSR off (RTC 0x01 = 0x%02x)\n", val);
+	return NOTIFY_DONE;
+}
+
 static int s2mpw03_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -401,6 +500,8 @@ static int s2mpw03_probe(struct platform_device *pdev)
 			s2m->top = map;
 		else if (s2mpw03_regmap_type[i] == S2MPW03_TYPE_PMIC)
 			s2m->pmic = map;
+		else if (s2mpw03_regmap_type[i] == S2MPW03_TYPE_RTC)
+			s2m->rtc = map;
 	}
 
 	ret = regmap_read(s2m->top, S2MPW03_TOP_REG_PMICID, &id);
@@ -439,6 +540,17 @@ static int s2mpw03_probe(struct platform_device *pdev)
 					   S2MPW03_PMIC_REG_LDO_CTRL2);
 		if (ret)
 			return dev_err_probe(dev, ret, "register dump failed\n");
+	}
+
+	s2mpw03_log_power_state(s2m);
+
+	if (poweroff_clear_smpl) {
+		ret = devm_register_sys_off_handler(dev, SYS_OFF_MODE_POWER_OFF_PREPARE,
+						    SYS_OFF_PRIO_DEFAULT,
+						    s2mpw03_power_off_prepare, s2m);
+		if (ret)
+			return dev_err_probe(dev, ret, "no power off handler\n");
+		dev_info(dev, "SMPL and WTSR will be cleared on power off\n");
 	}
 
 	ret = devm_mfd_add_devices(dev, PLATFORM_DEVID_NONE, s2mpw03_devs,
