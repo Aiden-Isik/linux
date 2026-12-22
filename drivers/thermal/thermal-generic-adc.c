@@ -22,6 +22,7 @@ struct gadc_thermal_info {
 	struct iio_channel *channel;
 	s32 *lookup_table;
 	int nlookup_table;
+	bool strict;
 };
 
 static int gadc_thermal_adc_to_temp(struct gadc_thermal_info *gti, int val)
@@ -64,6 +65,11 @@ static int gadc_thermal_get_temp(struct thermal_zone_device *tz, int *temp)
 	ret = iio_read_channel_processed(gti->channel, &val);
 	if (ret < 0)
 		return ret;
+
+	/* The table is sorted by falling ADC values */
+	if (gti->strict && (val > gti->lookup_table[1] ||
+			    val < gti->lookup_table[2 * gti->nlookup_table - 1]))
+		return -ERANGE;
 
 	*temp = gadc_thermal_adc_to_temp(gti, val);
 
@@ -164,6 +170,7 @@ static int gadc_thermal_read_linear_lookup_table(struct device *dev,
 	}
 
 	gti->nlookup_table = ntable / 2;
+	gti->strict = of_property_read_bool(np, "temperature-lookup-strict");
 
 	return 0;
 }

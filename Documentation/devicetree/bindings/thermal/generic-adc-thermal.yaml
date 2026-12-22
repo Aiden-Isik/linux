@@ -44,6 +44,15 @@ properties:
         - description: Temperature in milliCelsius
         - description: ADC read value
 
+  temperature-lookup-strict:
+    type: boolean
+    description:
+      ADC values outside of the lookup table are an error (open or shorted
+      sensor) instead of the first or last temperature of the table.
+
+  '#io-channel-cells':
+    const: 0
+
 required:
   - compatible
   - io-channels
