@@ -22,6 +22,7 @@
 #include <linux/list.h>
 #include <linux/spinlock.h>
 #include <linux/semaphore.h>
+#include <linux/regulator/consumer.h>
 #include "nanohub_platform.h"
 #include <linux/sched/clock.h>
 #include <linux/sched/signal.h>
@@ -280,6 +281,8 @@ struct contexthub_ipc_info {
 	struct wakeup_source *ws_reset;
 	/* chub f/w callstack */
 	struct contexthub_symbol_table *symbol_table;
+	struct regulator *vdd;		/* the sensors, NULL: not described */
+	bool vdd_on;			/* under poweron_mutex */
 	/* communicate with others */
 	/* chub notifiers */
 	struct contexthub_notifier_block chub_cipc_nb;
@@ -500,6 +503,7 @@ int contexthub_download_cm55_image(struct contexthub_ipc_info *chub);
 void contexthub_handle_debug(struct contexthub_ipc_info *chub, enum chub_err_type err);
 int contexthub_bootup_init(struct contexthub_ipc_info *chub);
 void contexthub_bootup_exit(struct contexthub_ipc_info *chub);
+void contexthub_bootup_shutdown(struct contexthub_ipc_info *chub);
 int contexthub_poweron(struct contexthub_ipc_info *chub);
 int contexthub_shutdown(struct contexthub_ipc_info *chub);
 int contexthub_reset(struct contexthub_ipc_info *chub, bool force_load, enum chub_err_type err);

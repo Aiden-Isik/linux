@@ -91,6 +91,7 @@ MODULE_PARM_DESC(fw_name, "CHUB firmware file (default: os.checked.bin)");
 
 static DEFINE_MUTEX(poweron_mutex);
 static enum chub_stage stage_done;	/* resets with the module */
+static bool going_down;			/* restart or power off, under poweron_mutex */
 static bool block_powered;		/* by us, also if stage 1 failed later */
 
 bool contexthub_auto_reset(void)
@@ -863,6 +864,51 @@ static int contexthub_block_on(struct contexthub_ipc_info *chub)
 }
 
 /*
+ * Supply of the sensors, not of the hub: without it the hub runs, but finds
+ * none. On before the hub starts, because it looks for them only once. Then it
+ * stays on until the shutdown, as the hub cannot be stopped before.
+ */
+static int contexthub_vdd_on(struct contexthub_ipc_info *chub)
+{
+	int ret;
+
+	if (chub->vdd_on)
+		return 0;
+	if (!chub->vdd) {
+		nanohub_dev_warn(chub->dev, "no supply for the sensors described\n");
+		return 0;
+	}
+	ret = regulator_enable(chub->vdd);
+	if (ret) {
+		nanohub_dev_err(chub->dev, "sensor supply not on: %d\n", ret);
+		return ret;
+	}
+	chub->vdd_on = true;
+	msleep(20);
+	nanohub_dev_info(chub->dev, "sensor supply is on\n");
+	return 0;
+}
+
+static void contexthub_vdd_off(struct contexthub_ipc_info *chub)
+{
+	int ret, i;
+
+	if (!chub->vdd_on)
+		return;
+	/* the PMIC is behind a firmware, an answer can get lost */
+	for (i = 0; i < 3; i++) {
+		ret = regulator_disable(chub->vdd);
+		if (!ret) {
+			chub->vdd_on = false;
+			nanohub_dev_info(chub->dev, "sensor supply is off\n");
+			return;
+		}
+		msleep(20);
+	}
+	nanohub_dev_err(chub->dev, "sensor supply not off: %d\n", ret);
+}
+
+/*
  * Returns -EAGAIN when it stopped at the wanted stage. An error leaves
  * stage_done as it was, the next call tries the same stage again.
  */
@@ -872,6 +918,9 @@ int contexthub_poweron(struct contexthub_ipc_info *chub)
 	struct device *dev = chub->dev;
 
 	guard(mutex)(&poweron_mutex);
+
+	if (going_down)
+		return -ESHUTDOWN;
 
 	if (atomic_read(&chub->chub_status) == CHUB_ST_NO_POWER) {
 		if (!chub->sram || !chub->sram_size) {
@@ -908,6 +957,10 @@ int contexthub_poweron(struct contexthub_ipc_info *chub)
 
 		if (stage < CHUB_STAGE_RUN)
 			goto hold;
+
+		ret = contexthub_vdd_on(chub);
+		if (ret)
+			return ret;
 
 		if (!strcmp(chub->os_name, os_image[0]) || chub->os_name[0] != 'o') {
 			nanohub_dev_info(dev, "OS name not saved: %s\n",
@@ -1324,6 +1377,14 @@ int contexthub_bootup_init(struct contexthub_ipc_info *chub)
 	return ret;
 }
 
+/* restart or power off: the hub goes on until then, only without sensors */
+void contexthub_bootup_shutdown(struct contexthub_ipc_info *chub)
+{
+	guard(mutex)(&poweron_mutex);
+	going_down = true;
+	contexthub_vdd_off(chub);
+}
+
 /* module removal: stop the CHUB before its driver state goes away */
 void contexthub_bootup_exit(struct contexthub_ipc_info *chub)
 {
@@ -1348,6 +1409,7 @@ void contexthub_bootup_exit(struct contexthub_ipc_info *chub)
 		nanohub_dev_warn(chub->dev, "CHUB block stays powered\n");
 	block_powered = false;
 	stage_done = CHUB_STAGE_STATE;
+	contexthub_vdd_off(chub);
 	mutex_unlock(&poweron_mutex);
 
 	cancel_work_sync(&chub->debug_work);
