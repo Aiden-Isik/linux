@@ -14,19 +14,28 @@
  *
  * By default the driver only reads, and the pad stops the power about 150 s
  * after placing and does not start again until the watch is lifted or the pad
- * loses its mains. Two writes of the vendor's driver can be switched on:
+ * loses its mains. Three writes of the vendor's driver can be switched on:
  *   kick_ms=10000  watchdog kick, bit 7 of the command register. Alone it is
  *                  not enough, the pad stopped after 162 s.
  *   rx_id=0x56     packet that tells the pad the id of the watch. With both
  *                  the pad stayed on for 10 minutes, the length of the test.
- * Nothing else is written. Output voltage and current, AP mode, flags,
- * interrupts and the enable pin are left alone.
+ *   ap_mode=       lower output voltage, less heat in the receiver and in the
+ *                  charger. The vendor uses 0x10 until it knows the pad, then
+ *                  0x02 and from 88 % on 0x11. Written once per setting, 10 s
+ *                  after placing and after the id packets, and set back to 0
+ *                  if the output is not low after 5 s. Lasts until the receiver
+ *                  loses its power; a change of the setting is tried at once.
+ *   vbat_mon=1     with ap_mode: battery voltage monitoring (flag bit 7) first.
+ *                  Without it 0x11 was stored but changed nothing.
+ *   vrect_set=1    with ap_mode: Vrect setting 9 first, as the vendor.
+ * Nothing else is written. Other flags, interrupts, current limit and the enable pin
+ * are left alone.
  *
  * It is not known whether the charging still ends without kicks once the id
  * has been sent, so protecting the battery is the job of the charger driver.
  * Before every write it has to be there: input online, charge_behaviour "auto"
  * (it has a value only while the driver supervises and can switch the charging
- * off) and a battery temperature. Both writes also stop at the limits for
+ * off) and a battery temperature. All writes also stop at the limits for
  * temperature and charge level and after a longest time, then until the watch
  * has left the pad.
  *
@@ -79,6 +88,17 @@
 #define P9222_TX_DATA_TX_ID		0x01
 #define P9222_WPC_FLAG_REG		0x80
 #define P9222_WATCHDOG_DIS		BIT(5)
+#define P9222_VBAT_MONITORING		BIT(7)
+#define P9222_VRECT_SET_REG		0x3f
+#define P9222_VRECT_SET_VENDOR		9
+#define P9222_VBAT_REG			0x88	/* 16 bit LE, mV, 0 without monitoring */
+#define P9222_VBAT_DIFF_MV		100
+#define P9222_AP_MODE_REG		0x9a
+#define P9222_AP_MODE_DEFAULT		0x00	/* 5.0 V, Vrect up to 6.0 V */
+#define P9222_AP_MODE_TX_ID		0x56	/* the only pad it is used with */
+#define P9222_AP_MODE_DELAY_MS		10000
+#define P9222_AP_MODE_VOUT_MIN_MV	4900	/* only from the normal 5.0 V */
+#define P9222_AP_MODE_VOUT_MAX_MV	5200
 
 #define P9222_CHARGER			"s2mpw03-charger"
 #define P9222_KICK_TRIES		3
@@ -106,6 +126,22 @@ MODULE_PARM_DESC(rx_id, "Id to send to the pad after placing (stock 0x56, defaul
 static unsigned int rx_id_count = 29;
 module_param(rx_id_count, uint, 0644);
 MODULE_PARM_DESC(rx_id_count, "How often to send the id (default 29)");
+
+static unsigned int ap_mode;
+module_param(ap_mode, uint, 0644);
+MODULE_PARM_DESC(ap_mode, "Output voltage mode: 0x11 = 4.7 V, 0x10 = 4.6 V, 0x02 = battery + 0.3 V (default 0 = 5.0 V)");
+
+static bool vbat_mon;
+module_param(vbat_mon, bool, 0644);
+MODULE_PARM_DESC(vbat_mon, "Before ap_mode: let the receiver watch the battery voltage (default N)");
+
+static bool vrect_set;
+module_param(vrect_set, bool, 0644);
+MODULE_PARM_DESC(vrect_set, "Before ap_mode: write the vendor's Vrect setting 9, go on if vbat_mon reads wrong (default N)");
+
+static int ap_result;
+module_param(ap_result, int, 0644);	/* a script clears it before a new setting */
+MODULE_PARM_DESC(ap_result, "Since placing: 0 = nothing tried, 1 = ap_mode works, else the error");
 
 static unsigned int kick_max_min = 60;
 module_param(kick_max_min, uint, 0644);
@@ -140,6 +176,8 @@ struct p9222_wpc {
 	u8 tx_id;			/* 0 = not known */
 	unsigned int rx_ids;		/* packets sent or tried */
 	unsigned long next_rx_id;	/* jiffies */
+	unsigned int ap_tried;		/* setting that was tried since placing */
+	u8 ap_now;			/* ap mode in the chip, set by us */
 
 	struct delayed_work work;
 	unsigned long fast_until;	/* jiffies */
@@ -376,6 +414,166 @@ static void p9222_kick_watchdog(struct p9222_wpc *chip)
 	}
 }
 
+/*
+ * Let the receiver watch the battery voltage, as the vendor's driver does right
+ * after placing. Returns 0 if the receiver then reports the voltage that the
+ * gauge measures.
+ */
+static int p9222_vbat_on(struct p9222_wpc *chip, unsigned int flags)
+{
+	unsigned int now, raw = 0;
+	int uv = 0, i, ret;
+
+	ret = regmap_write(chip->regmap, P9222_WPC_FLAG_REG,
+			   flags | P9222_VBAT_MONITORING);
+	if (!ret)
+		ret = regmap_read(chip->regmap, P9222_WPC_FLAG_REG, &now);
+	if (!ret && now != (flags | P9222_VBAT_MONITORING))
+		ret = -EIO;
+
+	for (i = 0; !ret && i < 10; i++) {
+		msleep(200);
+		if (p9222_supply_get("battery", POWER_SUPPLY_PROP_VOLTAGE_NOW, &uv) ||
+		    p9222_read_u16(chip, P9222_VBAT_REG, &raw))
+			continue;
+		if (abs((int)raw - uv / 1000) <= P9222_VBAT_DIFF_MV)
+			break;
+	}
+	if (i == 10)
+		ret = -ERANGE;
+	dev_info(chip->dev, "battery voltage: receiver %u mV, gauge %d mV (%d)\n",
+		 raw, uv / 1000, ret);
+	return ret;
+}
+
+static const struct p9222_ap_mode {
+	u8 mode;
+	u16 vout_min, vout_max;		/* mV, 5 s after the write */
+	bool needs_vbat;
+} p9222_ap_modes[] = {
+	{ 0x02, 4050, 4800, true },	/* battery + 0.3 V, at least 4.2 V */
+	{ 0x10, 4400, 4900, false },	/* 4.6 V */
+	{ 0x11, 4500, 4900, false },	/* 4.7 V */
+};
+
+/* Back to 5.0 V, in reverse order */
+static void p9222_ap_undo(struct p9222_wpc *chip, unsigned int flags)
+{
+	int ret, ret2;
+
+	ret = regmap_write(chip->regmap, P9222_AP_MODE_REG,
+			   P9222_AP_MODE_DEFAULT);
+	ret2 = regmap_write(chip->regmap, P9222_WPC_FLAG_REG, flags);
+	chip->ap_now = P9222_AP_MODE_DEFAULT;
+	dev_info(chip->dev, "ap mode back to 0x00 (%d), flags 0x%02x (%d)\n",
+		 ret, flags, ret2);
+}
+
+static int p9222_ap_apply(struct p9222_wpc *chip, const struct p9222_ap_mode *m,
+			  unsigned int flags)
+{
+	unsigned int now, vout, vrect;
+	int ret;
+
+	if (READ_ONCE(vrect_set)) {
+		ret = regmap_write(chip->regmap, P9222_VRECT_SET_REG,
+				   P9222_VRECT_SET_VENDOR);
+		if (ret)
+			return ret;
+	}
+	if (READ_ONCE(vbat_mon)) {
+		ret = p9222_vbat_on(chip, flags);
+		if (ret && (ret != -ERANGE || m->needs_vbat ||
+			    !READ_ONCE(vrect_set)))
+			return ret;
+	} else if (m->needs_vbat) {
+		return -EINVAL;
+	}
+
+	ret = regmap_write(chip->regmap, P9222_AP_MODE_REG, m->mode);
+	if (!ret)
+		ret = regmap_read(chip->regmap, P9222_AP_MODE_REG, &now);
+	if (ret)
+		return ret;
+	if (now != m->mode) {
+		dev_warn(chip->dev, "ap mode reads 0x%02x\n", now);
+		return -EIO;
+	}
+
+	msleep(1000);
+	ret = p9222_read_u16(chip, P9222_ADC_VOUT_REG, &vout);
+	if (ret)
+		return ret;
+	dev_info(chip->dev, "ap mode 0x%02x: Vout after 1 s %u mV\n", now, vout);
+	if (vout > P9222_AP_MODE_VOUT_MAX_MV)
+		return -EOVERFLOW;
+
+	msleep(4000);
+	ret = p9222_read_u16(chip, P9222_ADC_VOUT_REG, &vout);
+	if (!ret)
+		ret = p9222_read_u16(chip, P9222_ADC_VRECT_REG, &vrect);
+	if (ret)
+		return ret;
+	dev_info(chip->dev, "ap mode 0x%02x: after 5 s Vout %u mV, Vrect %u mV\n",
+		 now, vout, vrect);
+	return vout >= m->vout_min && vout < m->vout_max ? 0 : -ERANGE;
+}
+
+/*
+ * Lower the output voltage. Only known values, once per setting and time on the
+ * pad, only from the default mode with a normal output or from a mode set here.
+ * After a failure everything is put back.
+ */
+static void p9222_set_ap_mode(struct p9222_wpc *chip)
+{
+	unsigned int mode = READ_ONCE(ap_mode), old, vout, flags, key;
+	const struct p9222_ap_mode *m = NULL;
+	int i, ret;
+
+	key = mode | READ_ONCE(vbat_mon) << 8 | READ_ONCE(vrect_set) << 9;
+	if (chip->ap_tried == key || (!mode && !chip->ap_now))
+		return;
+	for (i = 0; i < ARRAY_SIZE(p9222_ap_modes); i++)
+		if (p9222_ap_modes[i].mode == mode)
+			m = &p9222_ap_modes[i];
+	if ((mode && !m) || chip->tx_id != P9222_AP_MODE_TX_ID ||
+	    time_before(jiffies, chip->online_since +
+			msecs_to_jiffies(P9222_AP_MODE_DELAY_MS)) ||
+	    (READ_ONCE(rx_id) && chip->rx_ids < READ_ONCE(rx_id_count)) ||
+	    !p9222_may_write(chip))
+		return;
+
+	/* nothing written yet, so a failed read may be repeated */
+	if (p9222_wait_idle(chip) ||
+	    regmap_read(chip->regmap, P9222_AP_MODE_REG, &old) ||
+	    regmap_read(chip->regmap, P9222_WPC_FLAG_REG, &flags) ||
+	    p9222_read_u16(chip, P9222_ADC_VOUT_REG, &vout))
+		return;
+
+	chip->ap_tried = key;
+	if (old != chip->ap_now || (flags & ~(P9222_WATCHDOG_DIS | P9222_VBAT_MONITORING)) ||
+	    (!old && ((flags & P9222_VBAT_MONITORING) ||
+		      vout < P9222_AP_MODE_VOUT_MIN_MV)) ||
+	    vout > P9222_AP_MODE_VOUT_MAX_MV) {
+		dev_warn(chip->dev, "ap mode left at 0x%02x (flags 0x%02x, Vout %u mV)\n",
+			 old, flags, vout);
+		WRITE_ONCE(ap_result, -EPERM);
+		return;
+	}
+	flags &= ~P9222_VBAT_MONITORING;
+
+	WRITE_ONCE(ap_result, 0);
+	ret = m ? p9222_ap_apply(chip, m, flags) : 0;
+	if (ret || !m)
+		p9222_ap_undo(chip, flags);
+	else
+		chip->ap_now = mode;
+	if (m)
+		dev_info(chip->dev, "ap mode 0x%02x (vbat_mon %d, vrect_set %d): %s (%d)\n",
+			 mode, vbat_mon, vrect_set, ret ? "no" : "works", ret);
+	WRITE_ONCE(ap_result, ret ?: 1);
+}
+
 static void p9222_went_online(struct p9222_wpc *chip)
 {
 	unsigned int vout = 0, vrect = 0, flag = 0;
@@ -398,6 +596,9 @@ static void p9222_went_online(struct p9222_wpc *chip)
 	chip->kicks = 0;
 	chip->rx_ids = 0;
 	chip->next_rx_id = jiffies;
+	chip->ap_tried = 0;
+	chip->ap_now = P9222_AP_MODE_DEFAULT;
+	WRITE_ONCE(ap_result, 0);
 
 	p9222_read_u16(chip, P9222_ADC_VOUT_REG, &vout);
 	p9222_read_u16(chip, P9222_ADC_VRECT_REG, &vrect);
@@ -452,6 +653,7 @@ static void p9222_work(struct work_struct *work)
 		}
 		p9222_send_rx_id(chip);
 		p9222_kick_watchdog(chip);
+		p9222_set_ap_mode(chip);
 	} else if (chip->online && ++chip->misses >= P9222_OFF_MISSES) {
 		chip->misses = 0;
 		WRITE_ONCE(chip->online, false);
