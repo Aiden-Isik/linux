@@ -354,7 +354,7 @@ void initialize_lps25h_pressure_factorytest(struct ssp_data *data)
 #if !defined(CONFIG_SENSORS_SSP_WISE) && !defined(CONFIG_SENSORS_SSP_FRESH) && !defined(CONFIG_SENSORS_SSP_LUCKY)
     data->convert_coef = 4096/100;
 #endif
-    sensors_register(data->prs_device, data, pressure_attrs,
+    data->prs_device = sensors_register(data->prs_device, data, pressure_attrs,
         "barometer_sensor");
 }
 

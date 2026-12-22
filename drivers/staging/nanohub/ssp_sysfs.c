@@ -271,6 +271,10 @@ int ssp_enable_sensor_type(struct ssp_data *data, int type, bool on,
 		if (!(cur & bit)) {
 			data->aiCheckStatus[type] = ADD_SENSOR_STATE;
 			enable_sensor(data, type, delay_ns);
+			if (data->aiCheckStatus[type] != RUNNING_SENSOR_STATE) {
+				mutex_unlock(&data->sysfs_op_mtx);
+				return -EIO;
+			}
 			atomic64_set(&data->aSensorEnable, cur | bit);
 		} else {
 			change_sensor_delay(data, type, delay_ns);
@@ -1021,7 +1025,7 @@ static void initialize_mcu_factorytest(struct ssp_data *data)
 	struct device *ret;
 
 	//sensors_register(data->mcu_device, data, mcu_attrs, "ssp_sensor");
-	ret = sensors_register(data->mcu_device, data, mcu_attrs, "ssp_sensor");
+	ret = data->mcu_device = sensors_register(data->mcu_device, data, mcu_attrs, "ssp_sensor");
 	data->mcu_device = ret;
 
 	pr_err("[SSP] initialize_mcu_factorytest [0x%x] [0x%x]\n", data->mcu_device, ret);

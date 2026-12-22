@@ -396,7 +396,7 @@ static struct device_attribute *acc_attrs[] = {
 
 void initialize_lsm6dsl_accel1_factorytest(struct ssp_data *data)
 {
-    sensors_register(data->acc32g_device, data, acc_attrs,
+    data->acc32g_device = sensors_register(data->acc32g_device, data, acc_attrs,
         "accelerometer_sensor1");
 }
 

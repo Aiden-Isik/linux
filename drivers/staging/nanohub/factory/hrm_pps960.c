@@ -788,7 +788,7 @@ static struct device_attribute *hrm_attrs[] = {
 
 void initialize_pps960_hrm_factorytest(struct ssp_data *data)
 {
-    sensors_register(data->hrm_device, data, hrm_attrs,
+    data->hrm_device = sensors_register(data->hrm_device, data, hrm_attrs,
         "hrm_sensor");
     pr_err("[SSP]: %s\n", __func__);
 }

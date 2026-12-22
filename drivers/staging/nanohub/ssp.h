@@ -1097,6 +1097,7 @@ void disable_timestamp_sync_timer(struct ssp_data *);
 int initialize_timestamp_sync_timer(struct ssp_data *);
 int initialize_chub_log_dump_node(struct ssp_data *);
 void remove_chub_log_dump_node(struct ssp_data *data);
+void remove_chub_log_dump_nodes(struct ssp_data *data);
 void remove_all_timestamp_sync_works(struct ssp_data *data);
 int initialize_timestamp_diff_sync_work(struct ssp_data *data);
 int initialize_post_suspend_timestamp_sync_work(struct ssp_data *data);
