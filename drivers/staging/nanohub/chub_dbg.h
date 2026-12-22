@@ -426,6 +426,8 @@ enum lpd_utc_cmd {
 
 int chub_dbg_init(struct contexthub_ipc_info *chub, void *logbuf, int logbuf_size);
 void *chub_dbg_get_memory(struct device_node *node);
+void chub_dbg_put_memory(void);
+void chub_dbg_exit(struct contexthub_ipc_info *chub);
 void chub_dbg_dump_hw(struct contexthub_ipc_info *chub, enum chub_err_type reason);
 void chub_dbg_print_hw(struct contexthub_ipc_info *chub);
 void chub_dbg_dump_on_reset(struct contexthub_ipc_info *chub);

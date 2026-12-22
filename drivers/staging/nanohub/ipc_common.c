@@ -585,7 +585,7 @@ static int cipc_set_map(int master)
 				if (cipc_get_offset_addr(user_map_base + next_user_pool_off) % IPC_ALIGN_SIZE)
 					CIPC_PRINT
 					    ("%s: align_check(%d) error: base:+%x, remain:%d\n",
-					    __func__,
+					    __func__, userid,
 					    cipc_get_offset_addr(user_map_base + next_user_pool_off),
 					    cipc_get_offset_addr(user_map_base + next_user_pool_off) % IPC_ALIGN_SIZE);
 				//CIPC_PRINT
@@ -645,7 +645,7 @@ int cipc_get_offset_owner(enum ipc_owner owner, unsigned int *start_off,
 			if (cipc_get_offset(user_info->map_info.reg) < onwer_start_off) {
 				CIPC_PRINT
 				    ("%s: new reg:%d is smaller than previous on start_off:+%x -> +%x\n", __func__,
-				     onwer_start_off,
+				     user_info->map_info.reg, onwer_start_off,
 				     cipc_get_offset(user_info->map_info.reg));
 				onwer_start_off =
 				    cipc_get_offset(user_info->map_info.reg);
@@ -755,7 +755,7 @@ int cipc_register(void *mb_addr, enum cipc_user_id tx, enum cipc_user_id rx,
 	}
 	/* clean up my ipc */
 	if (my_owner_id == IPC_OWN_ABOX) {
-		CIPC_PRINT("%s: owner:%d, clear my ipc\n", my_owner_id);
+		CIPC_PRINT("%s: owner:%d, clear my ipc\n", __func__, my_owner_id);
 		ipc_hw_read_int_status_reg_all((void *)mb_addr, IPC_SRC_MB0);
 		ipc_hw_read_int_status_reg_all((void *)mb_addr, IPC_DST_MB1);
 		ipc_hw_set_mcuctrl((void *)mb_addr, 0x1);
@@ -772,7 +772,7 @@ int cipc_register(void *mb_addr, enum cipc_user_id tx, enum cipc_user_id rx,
 	/* step: check valid of cipc map */
 	if (is_cipc_valid() != CIPC_TRUE) {
 		CIPC_PRINT("%s: owner:%d, fails is_cipc_valid \n",
-			__func__);
+			__func__, my_owner_id);
 		return CIPC_ERR;
 	}
 

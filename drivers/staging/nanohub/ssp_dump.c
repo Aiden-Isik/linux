@@ -330,104 +330,93 @@ static const struct file_operations ssp_chub_dram_mmap_fops = {
 	.mmap           = ssp_chub_dram_mmap,
 	.release        = ssp_chub_dram_mmap_release,
 };
+/* one character device with one minor in the class ssp_mmap_class */
+static int ssp_mmap_node_add(struct ssp_data *data, struct cdev *cdev, dev_t *num,
+			     const struct file_operations *fops,
+			     const char *region, const char *name)
+{
+	struct device *dev;
+	int ret;
+
+	ret = alloc_chrdev_region(num, 0, N_MINORS, region);
+	if (ret)
+		return ret;
+
+	cdev_init(cdev, fops);
+	cdev->owner = THIS_MODULE;
+	ret = cdev_add(cdev, *num, 1);
+	if (ret)
+		goto err_region;
+
+	dev = device_create(data->ssp_mmap_class, NULL, *num, NULL, "%s", name);
+	if (IS_ERR(dev)) {
+		ret = PTR_ERR(dev);
+		goto err_cdev;
+	}
+	return 0;
+
+err_cdev:
+	cdev_del(cdev);
+err_region:
+	unregister_chrdev_region(*num, N_MINORS);
+	return ret;
+}
+
+static void ssp_mmap_node_del(struct ssp_data *data, struct cdev *cdev, dev_t num)
+{
+	device_destroy(data->ssp_mmap_class, num);
+	cdev_del(cdev);
+	unregister_chrdev_region(num, N_MINORS);
+}
+
 int initialize_chub_log_dump_node(struct ssp_data *data)
 {
 	int ret;
-	dev_t dev0;
-	dev_t dev1;
-	bool dev_err = 0;
 
 	ssp_dump_data = data;
 
-	/* map1 */
-	ret = alloc_chrdev_region(&(data->ssp_mmap_dev_num), 0, N_MINORS, "ssp_mmap");
-	if (ret) {
-		ssp_infof("ssp_alloc_chrdev_region failed");
-		goto error;
-	}
-
-	data->ssp_mmap_dev_major = MAJOR(data->ssp_mmap_dev_num);
-	dev0 = MKDEV(MAJOR(data->ssp_mmap_dev_num), 0);
-	
-	cdev_init(&(data->ssp_mmap_cdev), &ssp_log_mmap_fops);
-	ret = cdev_add(&(data->ssp_mmap_cdev), dev0, 1);
-	if (ret) {
-		ssp_infof("cdev_add failed");
-		goto error_cdev;
-	}
-
-	/* map2 */
-	ret = alloc_chrdev_region(&(data->ssp_mmap_dev_num1), 0, N_MINORS, "ssp_chub_dram_mmap");
-	if (ret) {
-		ssp_infof("ssp_alloc_chrdev_region failed");
-		goto error;
-	}
-
-	data->ssp_mmap_dev_major1 = MAJOR(data->ssp_mmap_dev_num1);
-	dev1 = MKDEV(MAJOR(data->ssp_mmap_dev_num1), 0);
-	
-	cdev_init(&(data->ssp_mmap_cdev1), &ssp_chub_dram_mmap_fops);
-	ret = cdev_add(&(data->ssp_mmap_cdev1), dev1, 1);
-	if (ret) {
-		ssp_infof("cdev_add failed");
-		goto error_cdev;
-	}	
-
-	/* class create - common */
 	data->ssp_mmap_class = class_create("ssp_mmap_class");
 	if (IS_ERR(data->ssp_mmap_class)) {
 		ret = PTR_ERR(data->ssp_mmap_class);
-		goto error_class;
+		goto err;
 	}
 
+	ret = ssp_mmap_node_add(data, &data->ssp_mmap_cdev, &data->ssp_mmap_dev_num,
+				&ssp_log_mmap_fops, "ssp_mmap", "ssp_mmap_dev");
+	if (ret)
+		goto err_class;
 
-	/* create device */
-	data->ssp_mmap_cdev.owner = THIS_MODULE;
-	data->ssp_mmap_dev = device_create(data->ssp_mmap_class, NULL, dev0, NULL, "ssp_mmap_dev");
-	if (IS_ERR(data->ssp_mmap_dev)) {
-		ssp_infof("ssp_mmpa_device_create failed");
-		ret = PTR_ERR(data->ssp_mmap_dev);
-		cdev_del(&(data->ssp_mmap_cdev));
-		dev_err = true;
-	}
-
-	data->ssp_mmap_cdev1.owner = THIS_MODULE;
-	data->ssp_mmap_dev = device_create(data->ssp_mmap_class, NULL, dev1, NULL, "ssp_dram_mmap_dev");
-	if (IS_ERR(data->ssp_mmap_dev)) {
-		ssp_infof("ssp_mmpa_device_create failed");
-		ret = PTR_ERR(data->ssp_mmap_dev);
-		cdev_del(&(data->ssp_mmap_cdev));
-		if (dev_err)
-			goto error_dev;
-	}
+	ret = ssp_mmap_node_add(data, &data->ssp_mmap_cdev1, &data->ssp_mmap_dev_num1,
+				&ssp_chub_dram_mmap_fops, "ssp_chub_dram_mmap",
+				"ssp_dram_mmap_dev");
+	if (ret)
+		goto err_node;
 
 	return SUCCESS;
 
-error_class:
-	cdev_del(&(data->ssp_mmap_cdev));
-	cdev_del(&(data->ssp_mmap_cdev1));	
-error_cdev:
-	unregister_chrdev_region(data->ssp_mmap_dev_num, N_MINORS);
-	unregister_chrdev_region(data->ssp_mmap_dev_num1, N_MINORS);
-error_dev:
-	class_destroy(data->ssp_mmap_class);	
-error:
+err_node:
+	ssp_mmap_node_del(data, &data->ssp_mmap_cdev, data->ssp_mmap_dev_num);
+err_class:
+	class_destroy(data->ssp_mmap_class);
+err:
+	ssp_errf("failed %d", ret);
 	return ERROR;
+}
 
+void remove_chub_log_dump_nodes(struct ssp_data *data)
+{
+	ssp_mmap_node_del(data, &data->ssp_mmap_cdev1, data->ssp_mmap_dev_num1);
+	ssp_mmap_node_del(data, &data->ssp_mmap_cdev, data->ssp_mmap_dev_num);
+	class_destroy(data->ssp_mmap_class);
 }
 
 void remove_chub_log_dump_node(struct ssp_data *data)
 {
-	device_destroy(data->ssp_mmap_class, MKDEV(MAJOR(data->ssp_mmap_dev_num), 0));
-	cdev_del(&(data->ssp_mmap_cdev));
-	cdev_del(&(data->ssp_mmap_cdev1));
-	class_destroy(data->ssp_mmap_class);
-	unregister_chrdev_region(data->ssp_mmap_dev_num, 1);
-	unregister_chrdev_region(data->ssp_mmap_dev_num1, 1);
-	kvfree(data->chub_log_dump_buf);
+	remove_chub_log_dump_nodes(data);
 	cancel_work_sync(&data->work_chub_log_dump);
 	cancel_work_sync(&data->work_chub_dumpstate);
 	destroy_workqueue(data->chub_log_dump_wq);
+	kvfree(data->chub_log_dump_buf);
 
 	mutex_destroy(&data->chub_log_dump_mutex);
 	mutex_destroy(&data->chub_dram_dump_mutex);

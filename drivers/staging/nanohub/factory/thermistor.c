@@ -146,7 +146,7 @@ static struct device_attribute *thermistor_attrs[] = {
 void initialize_thermistor_factorytest(struct ssp_data *data)
 {
 	struct device *ret;
-	ret = sensors_register(data->thermistor_device, data, thermistor_attrs,
+	ret = data->thermistor_device = sensors_register(data->thermistor_device, data, thermistor_attrs,
 		"thermistor_sensor");
 
 	pr_err("[SSP] %s [0x%x] \n", __func__, ret);

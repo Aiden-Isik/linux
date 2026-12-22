@@ -79,7 +79,7 @@ static void cipc_func_put_datalock(unsigned long *flag)
 
 static int cipc_func_strncmp(char *dst, char *src, int size)
 {
-	return strncmp(dst, src, size);
+	return chub_io_strncmp(dst, src, size);
 }
 
 static void cipc_func_strncpy(char *dst, char *src, int size, int dst_io,
@@ -96,7 +96,7 @@ static void cipc_func_logout(const char *str, ...)
 	va_list vl;
 
 	va_start(vl, str);
-	printk(KERN_INFO, str, vl);
+	vprintk(str, vl);
 	va_end(vl);
 }
 
@@ -456,7 +456,7 @@ int contexthub_ipc_write_event(struct contexthub_ipc_info *chub,
 		break;
 	case MAILBOX_EVT_ENABLE_IRQ:
 	case MAILBOX_EVT_DISABLE_IRQ:
-		nanohub_dev_warn(chub->dev, "%s not support: %d\n", event);
+		nanohub_dev_warn(chub->dev, "%s not support: %d\n", __func__, event);
 		ret = -EINVAL;
 		break;
 	default:
@@ -709,7 +709,7 @@ int contexthub_ipc_read(struct contexthub_ipc_info *chub, uint8_t *rx,
 		if (chub->err_cnt[CHUB_ERR_READ_FAIL]) {
 			nanohub_err
 			    ("%s: fails to read data: ret:%d, len:%d errcnt:%d, err:%d\n",
-			     __func__, ret, chub->err_cnt[CHUB_ERR_READ_FAIL],
+			     __func__, ret, size, chub->err_cnt[CHUB_ERR_READ_FAIL],
 			     restart_err);
 			ipc_dump();
 			if (!restart_err)
@@ -744,9 +744,10 @@ int contexthub_ipc_if_init(struct contexthub_ipc_info *chub)
 #endif
 #ifdef CONFIG_SENSORS_SSP
 	chub->ssp_data = ssp_device_probe(chub->dev);
-	if(IS_ERR(chub->ssp_data)) {
+	if (IS_ERR_OR_NULL(chub->ssp_data)) {
 		nanohub_dev_info(chub->dev, "[Chub] ssp_probe failed \n");
-		return PTR_ERR(chub->ssp_data);
+		chub->ssp_data = NULL;
+		return -ENODEV;
 	}
 	ssp_platform_init(chub->ssp_data, chub);
 #endif

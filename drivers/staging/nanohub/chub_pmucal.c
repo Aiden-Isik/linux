@@ -65,6 +65,35 @@ static const struct pmucal_step chub_reset_release[] = {
 	P("CHUB_CPU_STATUS",	0x3304, BIT(0), BIT(0)),
 };
 
+/*
+ * Power gates of the CHUB SRAM. Samsung's cal-if writes this once at boot,
+ * long before the CHUB driver runs (s5e5515_lpd_sram_cal_data_init(), value
+ * for "watch-version" 5 and 6; the Galaxy Watch FE is 6): banks 4 to 6, used
+ * by the low power display firmware only, are off, the other ones are on.
+ */
+#define MEMORY_CTRL_CHUB_OUT	0x3fa0
+#define MEMORY_CTRL_CHUB_IN	0x3fa4
+#define CHUB_SRAM_BANKS		0xff000070
+
+static const struct {
+	const char *name;
+	u32 offset;
+} chub_pmu_state[] = {
+	{ "CRTC_CONTROL",		0x073c },
+	{ "CHUB_CONFIGURATION",		0x2100 },
+	{ "CHUB_STATUS",		0x2104 },
+	{ "CHUB_STATES",		0x2108 },
+	{ "CHUB_OPTION",		0x210c },
+	{ "CHUB_OUT",			0x2120 },
+	{ "CHUB_IN",			0x2124 },
+	{ "CHUB_CPU_CONFIGURATION",	0x3300 },
+	{ "CHUB_CPU_STATUS",		0x3304 },
+	{ "CM55_CONFIGURATION",		0x3500 },
+	{ "CM55_STATUS",		0x3504 },
+	{ "MEMORY_CTRL_CHUB_OUT",	MEMORY_CTRL_CHUB_OUT },
+	{ "MEMORY_CTRL_CHUB_IN",	MEMORY_CTRL_CHUB_IN },
+};
+
 static struct regmap *pmu;
 static struct device *pmu_dev;
 
@@ -78,7 +107,8 @@ static int pmucal_run(const char *what, const struct pmucal_step *s, int n)
 
 	for (i = 0; i < n; i++, s++) {
 		if (s->op == PMU_WRITE) {
-			ret = regmap_update_bits(pmu, s->offset, s->mask, s->value);
+			/* cal-if writes in any case, not only changed bits */
+			ret = regmap_write_bits(pmu, s->offset, s->mask, s->value);
 			if (ret)
 				goto fail;
 			continue;
@@ -86,7 +116,7 @@ static int pmucal_run(const char *what, const struct pmucal_step *s, int n)
 
 		ret = regmap_read_poll_timeout(pmu, s->offset, val,
 					       (val & s->mask) == s->value,
-					       10, 100000);
+					       10, 200000);
 		if (ret)
 			goto fail;
 	}
@@ -115,6 +145,63 @@ int chub_pmucal_init(struct platform_device *pdev)
 	pmu_dev = &pdev->dev;
 
 	return 0;
+}
+
+/* PMU registers are always accessible, also with the CHUB block off */
+void chub_pmucal_report(void)
+{
+	unsigned int val;
+	int i;
+
+	for (i = 0; pmu && i < ARRAY_SIZE(chub_pmu_state); i++)
+		if (!regmap_read(pmu, chub_pmu_state[i].offset, &val))
+			dev_info(pmu_dev, "pmu %04x %-22s %08x\n",
+				 chub_pmu_state[i].offset,
+				 chub_pmu_state[i].name, val);
+}
+
+static bool chub_pmu_bit0(u32 offset)
+{
+	unsigned int val = 0;
+
+	return pmu && !regmap_read(pmu, offset, &val) && (val & BIT(0));
+}
+
+bool chub_pmucal_cpu_running(void)
+{
+	return chub_pmu_bit0(0x3300) || chub_pmu_bit0(0x3304);
+}
+
+/* off after cal_chub_reset_assert(); SRAM and BAAW must not be accessed then */
+bool chub_pmucal_block_configured(void)
+{
+	return chub_pmu_bit0(0x2100);
+}
+
+bool chub_pmucal_cm55_running(void)
+{
+	return chub_pmu_bit0(0x3500) || chub_pmu_bit0(0x3504);
+}
+
+int chub_pmucal_sram_on(void)
+{
+	unsigned int val;
+	int ret;
+
+	if (!pmu)
+		return -ENODEV;
+
+	ret = regmap_write(pmu, MEMORY_CTRL_CHUB_OUT, CHUB_SRAM_BANKS);
+	if (ret)
+		return ret;
+
+	/* the CHUB firmware is in all banks but 4 to 6 */
+	ret = regmap_read_poll_timeout(pmu, MEMORY_CTRL_CHUB_IN, val,
+				       !(val & 0xff & ~CHUB_SRAM_BANKS),
+				       10, 200000);
+	if (ret)
+		dev_err(pmu_dev, "SRAM banks not on: %#x\n", val);
+	return ret;
 }
 
 int cal_chub_on(void)

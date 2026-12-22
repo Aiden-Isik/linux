@@ -153,7 +153,7 @@ static void ipc_print_logbuf(void)
 
 void ipc_dump(void)
 {
-	if (strncmp(CHUB_IPC_MAGIC, ipc.ipc_map->magic, sizeof(CHUB_IPC_MAGIC))) {
+	if (chub_io_strncmp(CHUB_IPC_MAGIC, ipc.ipc_map->magic, sizeof(CHUB_IPC_MAGIC))) {
 		CSP_PRINTF_INFO("%s: [%s]: ipc crash\n", NAME_PREFIX, __func__);
 		return;
 	}
@@ -295,7 +295,7 @@ static void *ipc_set_map(char *sram_base)
 	}
 
 #ifdef AP_IPC
-	if (strncmp(OS_UPDT_MAGIC, map->magic, sizeof(OS_UPDT_MAGIC))) {
+	if (chub_io_strncmp(OS_UPDT_MAGIC, map->magic, sizeof(OS_UPDT_MAGIC))) {
 		CSP_PRINTF_ERROR("%s: %s: %p has wrong magic key: %s -> %s\n",
 				 NAME_PREFIX, __func__, map, OS_UPDT_MAGIC,
 				 map->magic);

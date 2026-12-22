@@ -729,7 +729,7 @@ void initialize_ak09918c_magnetic_factorytest(struct ssp_data *data)
 	struct device *ret;     //int ret;
 
 	initialize_mag_variable(data);
-	ret = sensors_register(data->mag_device, data, mag_attrs, "magnetic_sensor");
+	ret = data->mag_device = sensors_register(data->mag_device, data, mag_attrs, "magnetic_sensor");
 }
 
 void remove_ak09918c_magnetic_factorytest(struct ssp_data *data)

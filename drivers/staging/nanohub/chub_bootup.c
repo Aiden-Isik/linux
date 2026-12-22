@@ -22,6 +22,7 @@
 #include <linux/vmalloc.h>
 #include <linux/version.h>
 #include <linux/namei.h>
+#include <linux/unaligned.h>
 #include "chub.h"
 #include "chub_exynos.h"
 
@@ -63,6 +64,43 @@ static DEFINE_MUTEX(pmu_shutdown_mutex);
 static DEFINE_MUTEX(chub_err_mutex);
 
 #define CHUB_BOOTUP_TIME_MS (3000)
+
+/*
+ * Bring-up: how far contexthub_poweron() goes. Raise the value and write to
+ * the "poweron" attribute of the device to go on from where it stopped.
+ */
+enum chub_stage {
+	CHUB_STAGE_STATE,	/* 0: only read the PMU, touch nothing */
+	CHUB_STAGE_BLOCK,	/* 1: SRAM banks, block on, TZPC and BAAW */
+	CHUB_STAGE_FIRMWARE,	/* 2: load and compare the firmware, set up ipc */
+	CHUB_STAGE_RUN,		/* 3: release the CPU, wait for "alive" */
+	CHUB_STAGE_SENSORS,	/* 4: talk to the sensor framework (SSP) */
+};
+
+static unsigned int stage = CHUB_STAGE_SENSORS;
+module_param(stage, uint, 0644);
+MODULE_PARM_DESC(stage, "0: read state, 1: block on, 2: firmware loaded, 3: CHUB runs, 4: sensors (default)");
+
+static bool auto_reset;
+module_param(auto_reset, bool, 0644);
+MODULE_PARM_DESC(auto_reset, "Restart the CHUB by itself after an error, as on stock (default: no)");
+
+static char *fw_name;
+module_param(fw_name, charp, 0444);
+MODULE_PARM_DESC(fw_name, "CHUB firmware file (default: os.checked.bin)");
+
+static DEFINE_MUTEX(poweron_mutex);
+static enum chub_stage stage_done;	/* resets with the module */
+
+bool contexthub_auto_reset(void)
+{
+	return auto_reset;
+}
+
+bool contexthub_sensors_wanted(void)
+{
+	return stage >= CHUB_STAGE_SENSORS;
+}
 
 static void contexthub_reset_token(struct contexthub_ipc_info *chub)
 {
@@ -154,6 +192,10 @@ void contexthub_handle_debug(struct contexthub_ipc_info *chub,
 		nanohub_dev_info(chub->dev,
 				 "%s: err:%d(cnt:%d), enter error status\n",
 				 __func__, err, chub->err_cnt[err]);
+		if (!auto_reset) {
+			nanohub_dev_err(chub->dev, "stopped after err:%d (auto_reset=0)\n", err);
+			return;
+		}
 		/* handle err */
 		chub->cur_err = err;
 		schedule_work(&chub->debug_work);
@@ -197,6 +239,40 @@ static int contexthub_verify_symtable(struct contexthub_ipc_info *chub,
 	return 0;
 }
 
+#define CHUB_FW_MIN_SIZE	SZ_4K
+
+/* The SRAM the firmware is in; stock clears all of it, also the banks that are off */
+static void contexthub_clear_sram(struct contexthub_ipc_info *chub)
+{
+	memset_io(chub->sram, 0, min_t(size_t, chub->sram_size, CHUB_SRAM_IMAGE_SIZE));
+	if (chub->sram_size > LPD_CHUB_IMAGE_START_OFFSET)
+		memset_io(chub->sram + LPD_CHUB_IMAGE_START_OFFSET, 0,
+			  chub->sram_size - LPD_CHUB_IMAGE_START_OFFSET);
+}
+
+/* read back what memcpy_toio() wrote: shows at once if a bank is off or not writable */
+static int contexthub_verify_image(struct contexthub_ipc_info *chub,
+				   const struct firmware *entry)
+{
+	size_t off;
+	u32 val;
+
+	for (off = 0; off + 4 <= entry->size; off += 4) {
+		if (off == CHUB_SRAM_IMAGE_SIZE)
+			off = LPD_CHUB_IMAGE_START_OFFSET;
+		if (off + 4 > entry->size)
+			break;
+		val = __raw_readl(chub->sram + off);
+		if (val != get_unaligned((u32 *)(entry->data + off))) {
+			nanohub_dev_err(chub->dev, "SRAM +%zx is %08x, not %08x\n", off, val,
+					get_unaligned((u32 *)(entry->data + off)));
+			return -EIO;
+		}
+	}
+	nanohub_dev_info(chub->dev, "firmware in the SRAM is correct (%zu bytes)\n", entry->size);
+	return 0;
+}
+
 static int contexthub_download_image(struct contexthub_ipc_info *chub,
 				     enum ipc_region reg)
 {
@@ -215,10 +291,17 @@ static int contexthub_download_image(struct contexthub_ipc_info *chub,
 
 		/* stock checks for /etc/firmware first, then falls back to the
 		 * image built into the driver; here the file is mandatory */
-		ret = request_firmware(&entry, chub->os_name, chub->dev);
+		ret = request_firmware(&entry, fw_name ?: chub->os_name, chub->dev);
 		if (ret)
 			nanohub_dev_err(chub->dev, "CHUB firmware %s not found (%d)\n",
-					chub->os_name, ret);
+					fw_name ?: chub->os_name, ret);
+		else if (entry->size <= CHUB_FW_MIN_SIZE || entry->size > chub->sram_size ||
+			 memcmp(entry->data + MAP_INFO_OFFSET, OS_UPDT_MAGIC, sizeof(OS_UPDT_MAGIC))) {
+			nanohub_dev_err(chub->dev, "%s is no CHUB firmware (%zu bytes)\n",
+					fw_name ?: chub->os_name, entry->size);
+			release_firmware(entry);
+			ret = -EINVAL;
+		}
 		chub_addr = chub->sram;
 	} else {
 		if (reg == IPC_REG_BL) {
@@ -254,6 +337,11 @@ static int contexthub_download_image(struct contexthub_ipc_info *chub,
 			entry->data + LPD_CHUB_IMAGE_START_OFFSET, entry->size - LPD_CHUB_IMAGE_START_OFFSET);
 	} else {
 		memcpy_toio(chub_addr, entry->data, entry->size);
+	}
+	ret = contexthub_verify_image(chub, entry);
+	if (ret) {
+		release_firmware(entry);
+		return ret;
 	}
 #else
 	memcpy_toio(chub_addr, entry->data, entry->size);
@@ -360,42 +448,38 @@ int contexthub_download_cm55_image(struct contexthub_ipc_info *chub)
 	return ret;
 }
 
-static void contexthub_set_baaw(struct contexthub_ipc_info *chub)
+static int contexthub_set_baaw(struct contexthub_ipc_info *chub)
 {
-	int ret, i;
+	const u32 c[4] = {
+		chub->baaw_info.baaw_c_chub_start, chub->baaw_info.baaw_c_chub_end,
+		chub->baaw_info.baaw_c_chub_remap, BAAW_RW_ACCESS_ENABLE,
+	};
+	const u32 *d = chub->baaw_info.baaw_d_chub_values;
+	int ret, i, bad = 0;
 
 	/* tzpc setting */
 	ret = exynos_smc(SMC_CMD_CONN_IF,
 			 (EXYNOS_CHUB << 32) | EXYNOS_SET_CONN_TZPC, 0, 0);
 	if (ret) {
-		nanohub_err("%s: TZPC setting fail\n", __func__);
-		return;
+		nanohub_err("%s: TZPC setting fail: %d\n", __func__, ret);
+		return -EACCES;
 	}
 
 	/* BAAW-C-CHUB for CHUB to access MAILBOX, CMGP, etc. 1 window is used */
-	if (!IS_ERR_OR_NULL(chub->baaw_c_chub)) {
-		//nanohub_info("%s BAAW_C_CHUB start 0x%lx end 0x%lx remap 0x%lx\n", __func__,
-		//	     chub->baaw_info.baaw_c_chub_start,
-		//	     chub->baaw_info.baaw_c_chub_end,
-		//	     chub->baaw_info.baaw_c_chub_remap);
-		IPC_HW_WRITE_BAAW_CHUB0(chub->baaw_c_chub,
-					chub->baaw_info.baaw_c_chub_start);
-		IPC_HW_WRITE_BAAW_CHUB1(chub->baaw_c_chub,
-					chub->baaw_info.baaw_c_chub_end);
-		IPC_HW_WRITE_BAAW_CHUB2(chub->baaw_c_chub,
-					chub->baaw_info.baaw_c_chub_remap);
-		IPC_HW_WRITE_BAAW_CHUB3(chub->baaw_c_chub, BAAW_RW_ACCESS_ENABLE);
-	}
-	/* BAAW-D-CHUB for CHUB to access SFRs. 1 window is used */
-	if (!IS_ERR_OR_NULL(chub->baaw_d_chub)) {
-		for (i = 0 ; i < sizeof(chub->baaw_info.baaw_d_chub_values)/sizeof(unsigned int) ; i++) {
-			if (!chub->baaw_info.baaw_d_chub_values[i])
-				break;
-			//nanohub_info("%s: BAAW_D_CHUB offset +%x %x\n", __func__,
-			//	     i * 4, chub->baaw_info.baaw_d_chub_values[i]);
-			__raw_writel(chub->baaw_info.baaw_d_chub_values[i], chub->baaw_d_chub + i * 4);
-		}
-	}
+	for (i = 0; i < 4; i++)
+		__raw_writel(c[i], chub->baaw_c_chub + i * 4);
+	/* BAAW-D-CHUB for CHUB to access SFRs */
+	for (i = 0; i < ARRAY_SIZE(chub->baaw_info.baaw_d_chub_values) && d[i]; i++)
+		__raw_writel(d[i], chub->baaw_d_chub + i * 4);
+
+	for (i = 0; i < 4; i++)
+		bad += __raw_readl(chub->baaw_c_chub + i * 4) != c[i];
+	for (i = 0; i < ARRAY_SIZE(chub->baaw_info.baaw_d_chub_values) && d[i]; i++)
+		bad += __raw_readl(chub->baaw_d_chub + i * 4) != d[i];
+	/* not fatal: write-only registers would look like this, too */
+	nanohub_dev_info(chub->dev, "tzpc and baaw set, %d D values, %d read back differently\n",
+			 i, bad);
+	return 0;
 }
 
 static int contexthub_reset_prepare(struct contexthub_ipc_info *chub)
@@ -410,9 +494,11 @@ static int contexthub_reset_prepare(struct contexthub_ipc_info *chub)
 
 	/* baaw config */
 	nanohub_dev_info(chub->dev, "%s: tzpc and baaw set\n", __func__);
-	contexthub_set_baaw(chub);
+	ret = contexthub_set_baaw(chub);
+	if (ret)
+		return ret;
 
-	contexthub_chub_ipc_init(chub);
+	ret = contexthub_chub_ipc_init(chub);
 
 	return ret;
 }
@@ -481,6 +567,10 @@ int contexthub_reset(struct contexthub_ipc_info *chub, bool force_load,
 	sysevent_put((void *)chub->lpd_sysevent_dev);
 #endif
 #endif
+	/* nothing to reset (and no register to touch) before the first start */
+	if (atomic_read(&chub->chub_status) == CHUB_ST_NO_POWER)
+		return -ENODEV;
+
 	mutex_lock(&reset_mutex);
 	nanohub_dev_info(chub->dev,
 			 "%s: force:%d, status:%d, in-reset:%d, err:%d, user:%d\n",
@@ -662,7 +752,7 @@ out:
 #endif
 
 #ifdef CONFIG_SENSORS_SSP
-	if (!ret) {
+	if (!ret && contexthub_sensors_wanted()) {
 		nanohub_warn("[SSP] ssp_platform_start_refrsh_task!");
 		ssp_platform_start_refrsh_task(chub->ssp_data);
     }
@@ -700,42 +790,88 @@ void contexthub_check_rtc(struct device *dev)
 	iounmap(mct);
 }
 
+/* stage 1: what stock does in cal-if at boot and in the probe function */
+static int contexthub_block_on(struct contexthub_ipc_info *chub)
+{
+	int ret;
+
+	chub_pmucal_report();
+	if (chub_pmucal_cm55_running()) {
+		nanohub_dev_err(chub->dev, "the display processor of the CHUB runs, not touched\n");
+		return -EBUSY;
+	}
+
+	ret = chub_pmucal_sram_on();
+	if (ret)
+		return ret;
+
+	if (chub_pmucal_cpu_running()) {
+		/* left running: Samsung's reset sequence instead of the first power on */
+		nanohub_dev_warn(chub->dev, "CHUB is already running, reset\n");
+		ret = cal_chub_reset_assert() ?: cal_chub_reset_release_config();
+	} else {
+		ret = contexthub_blk_poweron(chub);
+		/*
+		 * blk_on relies on CHUB_CONFIGURATION being set. It is not after
+		 * the reset assert at the last removal of this driver.
+		 */
+		if (!ret && !chub_pmucal_block_configured()) {
+			nanohub_dev_warn(chub->dev, "CHUB_CONFIGURATION is off, release config\n");
+			ret = cal_chub_reset_release_config();
+		}
+	}
+	if (!ret)
+		ret = contexthub_set_baaw(chub);
+	chub_pmucal_report();
+	return ret;
+}
+
+/*
+ * Returns -EAGAIN when it stopped at the wanted stage. An error leaves
+ * stage_done as it was, the next call tries the same stage again.
+ */
 int contexthub_poweron(struct contexthub_ipc_info *chub)
 {
 	int ret = 0;
 	struct device *dev = chub->dev;
 
+	guard(mutex)(&poweron_mutex);
+
 	if (atomic_read(&chub->chub_status) == CHUB_ST_NO_POWER) {
 		if (!chub->sram || !chub->sram_size) {
 			nanohub_dev_err(dev, "%s sram information is not available!\n", __func__);
-			return -1;
-		} else
-			nanohub_dev_info(dev, "%s 0x%lx, 0x%lx\n", __func__, chub->sram, chub->sram_size);
-		memset_io(chub->sram, 0, chub->sram_size);
-#if (CONTEXTHUB_FW_LOADER == USE_IMGLOADER)
-		ssp_check_hrm_int(chub->ssp_data, chub->dev);
-		ret = imgloader_boot(&chub->chub_img_desc[0]);
-#else
-		ret = contexthub_download_image(chub, IPC_REG_BL);
-#endif
-
-#if 0//def CONFIG_SENSORS_SSP // serene_tmp
-		if (ssp_get_firmware_type(chub->ssp_data) != FW_TYPE_PUSH) {
-			nanohub_dev_err(dev, "%s temporarily blocked \n", __func__);
-			return -1;
-		}
-#endif
-
-		if (ret) {
-			nanohub_dev_warn(dev, "fails to download bootloader\n");
-			return ret;
+			return -EINVAL;
 		}
 
-		ret = contexthub_ipc_drv_init(chub);
-		if (ret) {
-			dev_warn(dev, "fails to init ipc\n");
-			return ret;
+		if (stage < CHUB_STAGE_BLOCK)
+			goto hold;
+		if (stage_done < CHUB_STAGE_BLOCK) {
+			ret = contexthub_block_on(chub);
+			if (ret)
+				return ret;
+			stage_done = CHUB_STAGE_BLOCK;
 		}
+
+		if (stage < CHUB_STAGE_FIRMWARE)
+			goto hold;
+		if (stage_done < CHUB_STAGE_FIRMWARE) {
+			contexthub_clear_sram(chub);
+			ret = contexthub_download_image(chub, IPC_REG_BL);
+			if (ret) {
+				nanohub_dev_warn(dev, "fails to download bootloader\n");
+				return ret;
+			}
+
+			ret = contexthub_ipc_drv_init(chub);
+			if (ret) {
+				dev_warn(dev, "fails to init ipc\n");
+				return ret;
+			}
+			stage_done = CHUB_STAGE_FIRMWARE;
+		}
+
+		if (stage < CHUB_STAGE_RUN)
+			goto hold;
 
 		if (!strcmp(chub->os_name, os_image[0]) || chub->os_name[0] != 'o') {
 			nanohub_dev_info(dev, "OS name not saved: %s\n",
@@ -776,14 +912,28 @@ int contexthub_poweron(struct contexthub_ipc_info *chub)
 		IPC_HW_WRITE_DUMPGPR_CTRL(chub->chub_dumpgpr, 0x1);
 
 		// ioremap for control chub bus clk.
-		clk_con_div_clkcmu_chub_bus = ioremap(0x12801800, 0x10);
+		if (!clk_con_div_clkcmu_chub_bus)
+			clk_con_div_clkcmu_chub_bus = ioremap(0x12801800, 0x10);
 
 		if (clk_con_div_clkcmu_chub_bus == NULL) {
 			nanohub_info("chub_bus ioremap fail. skip changed frequency.\n");
 		}
 
 		contexthub_check_rtc(dev);
+
+		/* the ipc exists now, the interrupt handlers can work */
+		enable_irq(chub->irq_mailbox);
+		if (chub->irq_wdt > 0) {
+			chub->irq_wdt_disabled = 0;
+			enable_irq(chub->irq_wdt);
+		}
+		stage_done = CHUB_STAGE_RUN;
+
 		ret = contexthub_soc_poweron(chub);
+		if (ret) {
+			nanohub_dev_err(dev, "CPU release failed: %d\n", ret);
+			return ret;
+		}
 #if IS_ENABLED(CONFIG_EXYNOS_S2MPU)
 		ret = exynos_request_fw_stage2_ap("CHUB");
 		if (ret)
@@ -856,6 +1006,10 @@ int contexthub_poweron(struct contexthub_ipc_info *chub)
 #endif
 
 	return 0;
+
+hold:
+	nanohub_dev_info(dev, "stopped at stage %u\n", stage);
+	return -EAGAIN;
 }
 
 static void contexthub_select_os(struct contexthub_ipc_info *chub)
@@ -864,7 +1018,7 @@ static void contexthub_select_os(struct contexthub_ipc_info *chub)
 	u8 val = (u8)ipc_read_hw_value(IPC_VAL_HW_DEBUG);
 
 	if (!val) {
-		nanohub_dev_warn(chub->dev, "%s os number is invalid\n");
+		nanohub_dev_warn(chub->dev, "%s os number is invalid\n", __func__);
 		val = 1;
 	}
 	chub->sel_os = true;
@@ -881,7 +1035,7 @@ static void contexthub_select_os(struct contexthub_ipc_info *chub)
 	ret = contexthub_download_image(chub, IPC_REG_OS);
 #endif
 	if (ret)
-		nanohub_warn("%s: os download fail!");
+		nanohub_warn("%s: os download fail!", __func__);
 	ipc_write_hw_value(IPC_VAL_HW_BOOTMODE, chub->os_load);
 	ipc_write_hw_value(IPC_VAL_HW_DEBUG, READY_TO_GO);
 	contexthub_alive_check(chub);
@@ -930,9 +1084,17 @@ static ssize_t chub_poweron(struct device *dev,
 			    const char *buf, size_t count)
 {
 	struct contexthub_ipc_info *chub = dev_get_drvdata(dev);
-	int ret = contexthub_poweron(chub);
+	int ret = 0;
 
-	return ret < 0 ? ret : count;
+	/* already running and now stage 4: only the sensors are missing */
+	if (atomic_read(&chub->chub_status) != CHUB_ST_RUN)
+		ret = contexthub_poweron(chub);
+#ifdef CONFIG_SENSORS_SSP
+	if (!ret && contexthub_sensors_wanted())
+		ssp_platform_start_refrsh_task(chub->ssp_data);
+#endif
+
+	return ret < 0 && ret != -EAGAIN ? ret : count;
 }
 
 static ssize_t chub_reset(struct device *dev,
@@ -1073,7 +1235,7 @@ int contexthub_bootup_init(struct contexthub_ipc_info *chub)
 	int i;
 	int ret = 0;
 
-	contexthub_set_baaw(chub);
+	/* BAAW: contexthub_block_on(), with the block on */
 #ifdef CONFIG_EXYNOS_S2MPU
 	chub->s2mpu_nb.notifier_call = contexthub_s2mpu_notifier;
 	chub->s2mpu_nb.subsystem = "CHUB";
@@ -1105,3 +1267,36 @@ int contexthub_bootup_init(struct contexthub_ipc_info *chub)
 	return ret;
 }
 
+/* module removal: stop the CHUB before its driver state goes away */
+void contexthub_bootup_exit(struct contexthub_ipc_info *chub)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(attributes); i++)
+		device_remove_file(chub->dev, &attributes[i]);
+#ifdef CONFIG_SENSORS_SSP
+	ssp_platform_cancel_power_on(chub->ssp_data);
+#endif
+
+	mutex_lock(&poweron_mutex);
+	if (stage_done >= CHUB_STAGE_RUN) {
+		disable_irq(chub->irq_mailbox);
+		if (!chub->irq_wdt_disabled) {
+			chub->irq_wdt_disabled = 1;
+			disable_irq(chub->irq_wdt);
+		}
+	}
+	atomic_set(&chub->chub_status, CHUB_ST_NO_POWER);
+	if (stage_done >= CHUB_STAGE_BLOCK && cal_chub_reset_assert())
+		nanohub_dev_err(chub->dev, "CHUB not stopped\n");
+	stage_done = CHUB_STAGE_STATE;
+	mutex_unlock(&poweron_mutex);
+
+	cancel_work_sync(&chub->debug_work);
+	if (clk_con_div_clkcmu_chub_bus) {
+		iounmap(clk_con_div_clkcmu_chub_bus);
+		clk_con_div_clkcmu_chub_bus = NULL;
+	}
+	kfree(chub->symbol_table);
+	chub->symbol_table = NULL;
+}

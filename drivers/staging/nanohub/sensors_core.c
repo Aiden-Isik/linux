@@ -130,8 +130,11 @@ void sensors_unregister(struct device *dev,
 {
 	int i;
 
+	if (!dev)
+		return;
 	for (i = 0; attributes[i] != NULL; i++)
 		device_remove_file(dev, attributes[i]);
+	device_unregister(dev);
 }
 EXPORT_SYMBOL_GPL(sensors_unregister);
 
