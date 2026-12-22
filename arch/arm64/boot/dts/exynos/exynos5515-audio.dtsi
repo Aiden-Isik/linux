@@ -35,6 +35,22 @@
 			      "bus";
 	};
 
+	/*
+	 * The four registers of CMU_DPU that belong to the codec interface.
+	 * Audio uses this and not &cmu_dpu: that driver also sets up the
+	 * automatic clock gating of the display.
+	 */
+	cmu_dpu_aud: audio-clock-controller@13800000 {
+		compatible = "samsung,exynos5515-cmu-dpu-aud";
+		reg = <0x13800000 0x10000>;
+		#clock-cells = <1>;
+
+		clocks = <&oscclk>,
+			 <&cmu_top CLK_DOUT_CMU_DPU_AUDIF>;
+		clock-names = "oscclk", "audif";
+		samsung,pmu-syscon = <&pmu_system_controller>;
+	};
+
 	abox: audio-controller@13a50000 {
 		compatible = "samsung,exynos5515-abox";
 		reg = <0x13a50000 0x10000>,
@@ -43,26 +59,18 @@
 		reg-names = "sfr", "aud-status", "sysmmu";
 		#sound-dai-cells = <0>;
 
-		clocks = <&cmu_dpu CLK_GOUT_DPU_AUD_ACLK>,
-			 <&cmu_dpu CLK_GOUT_DPU_AUD_ACLK_IRQ>,
-			 <&cmu_dpu CLK_GOUT_DPU_AUD_BCLK_CNT>,
-			 <&cmu_dpu CLK_GOUT_DPU_AUD_UAIF0>,
-			 <&cmu_dpu CLK_GOUT_DPU_AUD_BCLK_UAIF0>,
-			 <&cmu_dpu CLK_GOUT_DPU_AUD_CODEC_MCLK>,
-			 <&cmu_dpu CLK_DOUT_DPU_AUD_UAIF0>,
-			 <&cmu_dpu CLK_DOUT_DPU_AUD_MCLK>,
+		/*
+		 * The gates stay under automatic control of the hardware, as
+		 * the bootloader left them.
+		 */
+		clocks = <&cmu_dpu_aud CLK_DOUT_DPU_AUD_UAIF0>,
+			 <&cmu_dpu_aud CLK_DOUT_DPU_AUD_MCLK>,
 			 <&cmu_top CLK_DOUT_AUD_DIV2>,
 			 <&cmu_top CLK_MOUT_CMU_DPU_AUDIF>,
 			 <&cmu_top CLK_DOUT_CMU_DPU_AUDIF>,
-			 <&cmu_dpu CLK_MOUT_DPU_AUDIF_USER>,
-			 <&cmu_dpu CLK_MOUT_DPU_AUD_UAIF0>;
-		clock-names = "aclk",
-			      "aclk_irq",
-			      "cnt",
-			      "uaif0",
-			      "bclk_gate",
-			      "mclk_gate",
-			      "bclk",
+			 <&cmu_dpu_aud CLK_MOUT_DPU_AUDIF_USER>,
+			 <&cmu_dpu_aud CLK_MOUT_DPU_AUD_UAIF0>;
+		clock-names = "bclk",
 			      "mclk",
 			      "audif_src",
 			      "audif_mux",

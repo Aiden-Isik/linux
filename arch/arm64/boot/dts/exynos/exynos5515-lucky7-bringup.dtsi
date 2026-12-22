@@ -24,6 +24,7 @@
 
 &cmu_dpu { status = "disabled"; };
 &pinctrl_dpu { status = "disabled"; };
+&cmu_dpu_aud { status = "disabled"; };
 &abox { status = "disabled"; };
 &aud9001x { status = "disabled"; };
 &{/sound} { status = "disabled"; };
