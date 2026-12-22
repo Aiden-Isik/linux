@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Samsung Exynos5515 SoC display pipeline: DECON_F, DPP (DPU_DMA) and the
+ * DSIM MIPI DSI master with its DPHY.
+ *
+ * Addresses and interrupts from the stock SoC device tree (s5e5515-soc.dts
+ * from vendor_boot: decon_f@0x138C0000, dpp@0x138A4000/0x138A1000/
+ * 0x138A2000, dsim@0x138D0000, disp_ss@0x13861000,
+ * dphy_m2s0_dsim0@0x138E0000).
+ *
+ * The display power domain (pd-disp, PMU 0x12861d00) and CMU_DPU are left
+ * as the bootloader set them up (on), so they are not described here.
+ * The DPU SysMMU (0x13820000) is left in bypass.
+ */
+
+&soc {
+	dsim: dsi@138d0000 {
+		compatible = "samsung,exynos5515-dsim";
+		reg = <0x138d0000 0x200>,
+		      <0x138e0000 0x4000>,
+		      <0x13861000 0x10>;
+		reg-names = "dsim", "dphy", "sysreg";
+		interrupts = <GIC_SPI 115 IRQ_TYPE_LEVEL_HIGH>;
+		/* also needed for register access */
+		clocks = <&cmu_top CLK_GOUT_CMU_DPU_BUS>;
+		clock-names = "aclk";
+		/* MIPI_PHY_CONTROL isolation at PMU + 0x714 */
+		samsung,pmu-syscon = <&pmu_system_controller>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	decon: display-controller@138c0000 {
+		compatible = "samsung,exynos5515-decon";
+		reg = <0x138c0000 0x10000>,
+		      <0x138a0000 0x110>,
+		      <0x138a4000 0x1000>,
+		      <0x138b4000 0x1000>,
+		      <0x138a1000 0x1000>,
+		      <0x138b1000 0x1000>,
+		      <0x138a2000 0x1000>,
+		      <0x138b2000 0x1000>;
+		reg-names = "decon", "dma-common",
+			    "dma-vg0", "dpp-vg0",
+			    "dma-g0", "dpp-g0",
+			    "dma-g1", "dpp-g1";
+		interrupts = <GIC_SPI 108 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 107 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 106 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "frame-start", "frame-done", "extra";
+		clocks = <&cmu_top CLK_GOUT_CMU_DPU_BUS>;
+		clock-names = "aclk";
+		/* DPP channel for the primary plane: 0 = VG0 (stock default_ch) */
+		samsung,dpp-channel = <0>;
+		samsung,dsim = <&dsim>;
+		status = "disabled";
+	};
+};

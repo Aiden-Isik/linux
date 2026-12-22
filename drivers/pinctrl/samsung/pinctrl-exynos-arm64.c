@@ -491,7 +491,7 @@ const struct samsung_pinctrl_of_match_data exynos5433_of_data __initconst = {
 /* TODO: other exynos5515 pin controllers */
 
 /* pin banks of exynos5515 pin-controller 0 (ALIVE) */
-static const struct samsung_pin_bank_data exynos5515_pin_banks0[] __initconst = {
+static const struct samsung_pin_bank_data exynos5515_pin_banks0[] = {
 	GS101_PIN_BANK_EINTW(8, 0x000, "gpa0", 0x00, 0x00),
 	GS101_PIN_BANK_EINTW(7, 0x020, "gpa1", 0x04, 0x08),
 	EXYNOS850_PIN_BANK_EINTN(6, 0x040, "gpq0"),
@@ -499,7 +499,7 @@ static const struct samsung_pin_bank_data exynos5515_pin_banks0[] __initconst = 
 };
 
 /* pin banks of exynos5515 pin-controller 1 (CMGP) */
-static const struct samsung_pin_bank_data exynos5515_pin_banks1[] __initconst = {
+static const struct samsung_pin_bank_data exynos5515_pin_banks1[] = {
 	/*
          * TODO: These eintw macros are not entirely correct,
          * suspend will be broken as the two sysreg args are missing,
@@ -534,15 +534,21 @@ static const struct samsung_pin_bank_data exynos5515_pin_banks1[] __initconst = 
 	GS101_PIN_BANK_EINTW(1, 0x340, "gpm26", 0x68, 0x68),
 };
 
+/* pin banks of exynos5515 pin-controller 2 (DPU, audio interface pins) */
+static const struct samsung_pin_bank_data exynos5515_pin_banks2[] = {
+	EXYNOS5515_PIN_BANK_OFF_EINTN(5, 0x000, "gpb0"),
+	EXYNOS5515_PIN_BANK_OFF_EINTN(4, 0x020, "gpb1"),
+};
+
 /* pin banks of exynos5515 pin-controller 3 (FSYS) */
-static const struct samsung_pin_bank_data exynos5515_pin_banks3[] __initconst = {
+static const struct samsung_pin_bank_data exynos5515_pin_banks3[] = {
 	EXYNOS5515_PIN_BANK_OFF_EINTN(4, 0x000, "gpf0"),
 	EXYNOS5515_PIN_BANK_OFF_EINTN(8, 0x020, "gpf1"),
 	EXYNOS5515_PIN_BANK_OFF_EINTN(6, 0x040, "gpf2"),
 };
 
 /* pin banks of exynos5515 pin-controller 4 (PERI) */
-static const struct samsung_pin_bank_data exynos5515_pin_banks4[] __initconst = {
+static const struct samsung_pin_bank_data exynos5515_pin_banks4[] = {
 	GS101_PIN_BANK_EINTG(2, 0x000, "gpp0", 0x00, 0x00),
 	GS101_PIN_BANK_EINTG(2, 0x020, "gpp1", 0x04, 0x04),
 	GS101_PIN_BANK_EINTG(2, 0x040, "gpp2", 0x08, 0x08),
@@ -564,7 +570,7 @@ static const struct samsung_pin_bank_data exynos5515_pin_banks4[] __initconst = 
  * TODO: try gs101_pinctrl_{suspend,resume} (preserves eint_fltcon), as per
  * https://lore.kernel.org/all/20251202093613.852109-6-youngmin.nam@samsung.com/
  */
-static const struct samsung_pin_ctrl exynos5515_pin_ctrl[] __initconst = {
+static const struct samsung_pin_ctrl exynos5515_pin_ctrl[] = {
 	{
 		/* pin-controller instance 0 ALIVE data */
 		.pin_banks	= exynos5515_pin_banks0,
@@ -582,7 +588,9 @@ static const struct samsung_pin_ctrl exynos5515_pin_ctrl[] __initconst = {
 		.suspend	= exynos_pinctrl_suspend,
 		.resume		= exynos_pinctrl_resume,
 	}, {
-		/* pin-controller instance 2 DISP data */
+		/* pin-controller instance 2 DPU data */
+		.pin_banks	= exynos5515_pin_banks2,
+		.nr_banks	= ARRAY_SIZE(exynos5515_pin_banks2),
 	}, {
 		/* pin-controller instance 3 FSYS data */
 		.pin_banks	= exynos5515_pin_banks3,
@@ -602,7 +610,7 @@ static const struct samsung_pin_ctrl exynos5515_pin_ctrl[] __initconst = {
 	},
 };
 
-const struct samsung_pinctrl_of_match_data exynos5515_of_data __initconst = {
+const struct samsung_pinctrl_of_match_data exynos5515_of_data = {
 	.ctrl		= exynos5515_pin_ctrl,
 	.num_ctrl	= ARRAY_SIZE(exynos5515_pin_ctrl),
 };

@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Samsung Exynos5515 SoC audio subsystem device tree source:
+ * CMU_DPU (display and audio clocks), the DPU pin controller (audio pins)
+ * and ABOX.
+ *
+ * Register addresses, clocks, pins and PMU values come from the stock
+ * Samsung device tree (s5e5515-audio.dtsi, s5e5515-pinctrl.dtsi,
+ * pd-aud node).
+ *
+ * Copyright (c) 2026 Vicy-DE <maier_victor@web.de>
+ */
+
+/ {
+	aliases {
+		pinctrl2 = &pinctrl_dpu;
+	};
+};
+
+&soc {
+	cmu_dpu: clock-controller@13800000 {
+		compatible = "samsung,exynos5515-cmu-dpu";
+		reg = <0x13800000 0x10000>;
+		#clock-cells = <1>;
+
+		clocks = <&oscclk>,
+			 <&cmu_top CLK_DOUT_CMU_DPU_AUDIF>,
+			 <&cmu_top CLK_DOUT_CMU_DPU_AUD_BUS>,
+			 <&cmu_top CLK_DOUT_CMU_DPU_AUD_CPU>,
+			 <&cmu_top CLK_DOUT_CMU_DPU_BUS>;
+		clock-names = "oscclk",
+			      "audif",
+			      "aud_bus",
+			      "aud_cpu",
+			      "bus";
+	};
+
+	/*
+	 * The four registers of CMU_DPU that belong to the codec interface.
+	 * Audio uses this and not &cmu_dpu: that driver also sets up the
+	 * automatic clock gating of the display.
+	 */
+	cmu_dpu_aud: audio-clock-controller@13800000 {
+		compatible = "samsung,exynos5515-cmu-dpu-aud";
+		reg = <0x13800000 0x10000>;
+		#clock-cells = <1>;
+
+		clocks = <&oscclk>,
+			 <&cmu_top CLK_DOUT_CMU_DPU_AUDIF>;
+		clock-names = "oscclk", "audif";
+		samsung,pmu-syscon = <&pmu_system_controller>;
+	};
+
+	abox: audio-controller@13a50000 {
+		compatible = "samsung,exynos5515-abox";
+		reg = <0x13a50000 0x10000>,
+		      <0x12d1fef8 0x4>,
+		      <0x13840000 0x100>;
+		reg-names = "sfr", "aud-status", "sysmmu";
+		#sound-dai-cells = <0>;
+
+		/*
+		 * The gates stay under automatic control of the hardware, as
+		 * the bootloader left them.
+		 */
+		clocks = <&cmu_dpu_aud CLK_DOUT_DPU_AUD_UAIF0>,
+			 <&cmu_dpu_aud CLK_DOUT_DPU_AUD_MCLK>,
+			 <&cmu_top CLK_DOUT_AUD_DIV2>,
+			 <&cmu_top CLK_MOUT_CMU_DPU_AUDIF>,
+			 <&cmu_top CLK_DOUT_CMU_DPU_AUDIF>,
+			 <&cmu_dpu_aud CLK_MOUT_DPU_AUDIF_USER>,
+			 <&cmu_dpu_aud CLK_MOUT_DPU_AUD_UAIF0>;
+		clock-names = "bclk",
+			      "mclk",
+			      "audif_src",
+			      "audif_mux",
+			      "audif",
+			      "audif_user",
+			      "uaif0_mux";
+
+		/*
+		 * The driver sets AUDIF = AUD_PLL (1179.648 MHz) / 2 / 8 =
+		 * 73.728 MHz like Samsung's abox_set_audif_rate() with
+		 * uaif-max-div = 512, then derives MCLK (24.576 MHz) and BCLK
+		 * from it. Only the audio-only AUDIF branch is touched: the
+		 * AUD BUS clock also feeds the display DMA and stays as the
+		 * bootloader left it.
+		 */
+		samsung,audif-rate = <73728000>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&aud_i2s0_bus>, <&aud_codec_mclk>;
+
+		samsung,pmu-syscon = <&pmu_system_controller>;
+		/* PMU offset and mask releasing the audio pad retention */
+		samsung,pmu-pad-ret = <0x1d20 0x800>;
+		/* "need_smc" of pd-aud: TZPC of the DPU/AUD block */
+		samsung,tzpc-smc-addr = <0x13810204>;
+	};
+
+	pinctrl_dpu: pinctrl@13a60000 {
+		compatible = "samsung,exynos5515-pinctrl";
+		reg = <0x13a60000 0x1000>;
+	};
+};
+
+&pinctrl_dpu {
+	gpb0: gpb0-gpio-bank {
+		gpio-controller;
+		#gpio-cells = <2>;
+	};
+
+	gpb1: gpb1-gpio-bank {
+		gpio-controller;
+		#gpio-cells = <2>;
+	};
+
+	aud_codec_mclk: aud-codec-mclk-pins {
+		samsung,pins = "gpb0-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+
+	aud_i2s0_bus: aud-i2s0-bus-pins {
+		samsung,pins = "gpb0-1", "gpb0-2", "gpb0-3", "gpb0-4";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+
+	aud_i2s0_idle: aud-i2s0-idle-pins {
+		samsung,pins = "gpb0-1", "gpb0-2", "gpb0-3", "gpb0-4";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+
+	aud_i2s1_bus: aud-i2s1-bus-pins {
+		samsung,pins = "gpb1-0", "gpb1-1", "gpb1-2", "gpb1-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+
+	aud_i2s1_idle: aud-i2s1-idle-pins {
+		samsung,pins = "gpb1-0", "gpb1-1", "gpb1-2", "gpb1-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+};

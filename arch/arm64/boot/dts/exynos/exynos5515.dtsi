@@ -8,6 +8,7 @@
 #include <dt-bindings/clock/samsung,exynos5515-cmu.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/soc/samsung,exynos-usi.h>
 
 / {
 	compatible = "samsung,exynos5515";
@@ -193,6 +194,41 @@
 			status = "disabled";
 		};
 
+		/*
+		 * USI00 (vendor "uart1", used for Bluetooth on lucky7). The
+		 * SW_CONF register is SYSREG_PERI + 0x1070 (vendor usi-offset
+		 * 0x70 relative to syscon@10021000), like Exynos850.
+		 */
+		usi00: usi@100d00c0 {
+			compatible = "samsung,exynos5515-usi",
+				     "samsung,exynos850-usi";
+			reg = <0x100d00c0 0x20>;
+			samsung,sysreg = <&sysreg_peri 0x1070>;
+			samsung,mode = <USI_MODE_UART>;
+			samsung,clkreq-on; /* needed for UART RX */
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges;
+			clocks = <&cmu_peri CLK_GOUT_PERI_USI00_USI_PCLK>,
+				 <&cmu_peri CLK_GOUT_PERI_USI00_USI_IPCLK>;
+			clock-names = "pclk", "ipclk";
+			status = "disabled";
+
+			serial_1: serial@100d0000 {
+				compatible = "samsung,exynos5515-uart",
+					     "google,gs101-uart";
+				reg = <0x100d0000 0xc0>;
+				interrupts = <GIC_SPI 182 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&cmu_peri CLK_GOUT_PERI_USI00_USI_PCLK>,
+					 <&cmu_peri CLK_GOUT_PERI_USI00_USI_IPCLK>;
+				clock-names = "uart", "clk_uart_baud0";
+				pinctrl-names = "default";
+				pinctrl-0 = <&uart1_bus>;
+				samsung,uart-fifosize = <64>;
+				status = "disabled";
+			};
+		};
+
 		hsi2c_5: i2c@100e0000 {
 			compatible = "i2c-gpio";
 			#address-cells = <1>;
@@ -247,6 +283,22 @@
 			clocks = <&cmu_fsys CLK_GOUT_FSYS_MMC_EMBD_ACLK>,
 				 <&cmu_fsys CLK_GOUT_FSYS_MMC_EMBD_SDCLKIN>;
 			clock-names = "biu", "ciu";
+			status = "disabled";
+		};
+
+		/* MMC_CARD host (vendor "dwmmc2"), SDIO Wi-Fi on lucky7 */
+		mmc_card: mmc@10510000 {
+			compatible = "samsung,exynos5515-dw-mshc",
+				     "samsung,exynos7-dw-mshc";
+			reg = <0x10510000 0x2000>;
+			interrupts = <GIC_SPI 123 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			clocks = <&cmu_fsys CLK_GOUT_FSYS_MMC_CARD_ACLK>,
+				 <&cmu_fsys CLK_GOUT_FSYS_MMC_CARD_SDCLKIN>;
+			clock-names = "biu", "ciu";
+			fifo-depth = <64>;
 			status = "disabled";
 		};
 
@@ -330,6 +382,16 @@
 				      "peri";
 		};
 
+		adc: adc@12b40000 {
+			compatible = "samsung,exynos5515-adc";
+			reg = <0x12b40000 0x100>;
+			interrupts = <GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&cmu_cmgp CLK_GOUT_CMGP_ADC_PCLK_S0>;
+			clock-names = "adc";
+			#io-channel-cells = <1>;
+			status = "disabled";
+		};
+
 		cmu_top: clock-controller@15410000 {
 			compatible = "samsung,exynos5515-cmu-top";
 			reg = <0x15410000 0x10000>;
@@ -373,4 +435,26 @@
 };
 
 #include "exynos5515-pinctrl.dtsi"
-#include "arm/samsung/exynos-syscon-restart.dtsi"
+#include "exynos5515-display.dtsi"
+#include "exynos5515-gpu.dtsi"
+#include "exynos5515-chub.dtsi"
+#include "exynos5515-audio.dtsi"
+
+/* exynos-syscon-restart.dtsi has the registers of older SoCs: reading them aborts */
+&pmu_system_controller {
+	poweroff: syscon-poweroff {
+		compatible = "syscon-poweroff";
+		regmap = <&pmu_system_controller>;
+		offset = <0x30c>;
+		mask = <0x100>;
+		value = <0x0>;
+	};
+
+	reboot: syscon-reboot {
+		compatible = "syscon-reboot";
+		regmap = <&pmu_system_controller>;
+		offset = <0x3d00>;
+		mask = <0x2>;
+		value = <0x2>;
+	};
+};

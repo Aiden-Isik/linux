@@ -630,6 +630,34 @@ config CHARGER_MAX77650
 	  Say Y to enable support for the battery charger control of MAX77650
 	  PMICs.
 
+config CHARGER_S2MPW03
+	tristate "Samsung S2MPW03 charger"
+	depends on MFD_S2MPW03
+	depends on IIO
+	help
+	  Battery charger of the Samsung S2MPW03 PMIC (Galaxy Watch4/FE).
+
+config FUELGAUGE_S2MPW03
+	tristate "Samsung S2MPW03 fuel gauge and battery"
+	depends on MFD_S2MPW03
+	help
+	  Fuel gauge of the Samsung S2MPW03 PMIC. Registers the "battery"
+	  power supply (capacity, status, voltage, current).
+
+config WIRELESS_P9222
+	tristate "IDT P9222 wireless power receiver"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Minimal driver for the IDT/Renesas P9222 Qi wireless power
+	  receiver found in Samsung watches. Reports whether the watch
+	  sits on a wireless charger.
+
+	  By default the driver only reads, and the pad stops after about
+	  150 s. The module parameters kick_ms=10000 and rx_id=0x56 switch on
+	  the watchdog kick and the id packet of the stock kernel. Use them
+	  only together with a charger driver that supervises the battery.
+
 config CHARGER_MAX77693
 	tristate "Maxim MAX77693 battery charger driver"
 	depends on MFD_MAX77693

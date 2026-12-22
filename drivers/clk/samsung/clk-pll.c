@@ -1588,7 +1588,7 @@ static const struct clk_ops samsung_a9fraco_clk_min_ops = {
 	.recalc_rate = samsung_a9fraco_recalc_rate,
 };
 
-static void __init _samsung_clk_register_pll(struct samsung_clk_provider *ctx,
+static void _samsung_clk_register_pll(struct samsung_clk_provider *ctx,
 				const struct samsung_pll_clock *pll_clk)
 {
 	struct samsung_clk_pll *pll;
@@ -1770,7 +1770,7 @@ static void __init _samsung_clk_register_pll(struct samsung_clk_provider *ctx,
 	samsung_clk_add_lookup(ctx, &pll->hw, pll_clk->id);
 }
 
-void __init samsung_clk_register_pll(struct samsung_clk_provider *ctx,
+void samsung_clk_register_pll(struct samsung_clk_provider *ctx,
 			const struct samsung_pll_clock *pll_list,
 			unsigned int nr_pll)
 {

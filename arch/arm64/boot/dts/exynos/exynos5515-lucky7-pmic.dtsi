@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Samsung Galaxy Watch FE (lucky7): ACPM firmware interface and the S2MPW03
+ * PMIC behind it, with charger and fuel gauge.
+ *
+ * SoC addresses from Samsung's s5e5515-acpm.dtsi, everything below "pmic"
+ * from the stock DTBO of the SM-R861.
+ *
+ * All drivers for these nodes are modules without aliases, so nothing here
+ * is touched until they are loaded by hand. No other node may refer to one
+ * of these: it would wait for a driver that is not there.
+ *
+ * Copyright (c) 2026 Aiden Isik <aidenisik+git@member.fsf.org>
+ */
+
+#include <dt-bindings/input/input.h>
+
+/ {
+	firmware {
+		acpm_ipc: power-management {
+			compatible = "samsung,exynos5515-acpm-ipc";
+			mboxes = <&ap2apm_mailbox>;
+			shmem = <&apm_sram>;
+
+			pmic {
+				compatible = "samsung,s2mpw03-pmic";
+				/* s2mpw03mfd@1f, acpm-ipc-channel */
+				samsung,acpm-ipc-channel = <2>;
+				/* s2mpw03mfd@1f; not used by the driver yet */
+				interrupts = <GIC_SPI 1 IRQ_TYPE_LEVEL_HIGH>;
+
+				s2mpw03_charger: charger {
+					compatible = "samsung,s2mpw03-charger";
+					/*
+					 * What the bootloader sets, so that
+					 * nothing has to be lowered. Stock:
+					 * up to 240 mA; 4420 mV, in steps
+					 * down to 4310 mV from 1000 charge
+					 * cycles on.
+					 */
+					constant-charge-current-max-microamp = <175000>;
+					constant-charge-voltage-max-microvolt = <4350000>;
+				};
+
+				fuelgauge {
+					compatible = "samsung,s2mpw03-fuelgauge";
+					fuelgauge,capacity_max = <1000>;
+					fuelgauge,capacity_max_margin = <130>;
+					fuelgauge,capacity_min = <(-8)>;
+					fuelgauge,capacity_calculation_type = <31>;
+					fuelgauge,capacity_full = <240>;
+				};
+
+				power-key {
+					compatible = "samsung,s2mpw03-power-key";
+					linux,code = <KEY_POWER>;
+				};
+			};
+		};
+	};
+};
+
+&soc {
+	ap2apm_mailbox: mailbox@12900000 {
+		compatible = "samsung,exynos5515-mbox";
+		reg = <0x12900000 0x1000>;
+		clocks = <&cmu_apm CLK_GOUT_APM_MAILBOX_AP_PCLK>;
+		clock-names = "pclk";
+		interrupts = <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH>;
+		#mbox-cells = <0>;
+	};
+
+	apm_sram: sram@12d00000 {
+		compatible = "samsung,exynos5515-acpm-sram";
+		reg = <0x12d00000 0x22000>;
+	};
+};

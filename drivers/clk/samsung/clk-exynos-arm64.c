@@ -82,7 +82,7 @@ static bool is_pll_con1_reg(unsigned long off)
  *
  * Set manual control mode for all gate and PLL clocks.
  */
-static void __init exynos_arm64_init_clocks(struct device_node *np,
+static void exynos_arm64_init_clocks(struct device_node *np,
 					    const struct samsung_cmu_info *cmu)
 {
 	const unsigned long *reg_offs = cmu->clk_regs;
@@ -145,7 +145,7 @@ static void __init exynos_arm64_init_clocks(struct device_node *np,
  *
  * Return: 0 on success or a negative error code on failure.
  */
-static int __init exynos_arm64_enable_bus_clk(struct device *dev,
+static int exynos_arm64_enable_bus_clk(struct device *dev,
 		struct device_node *np, const struct samsung_cmu_info *cmu)
 {
 	struct clk *parent_clk;
@@ -170,7 +170,7 @@ static int __init exynos_arm64_enable_bus_clk(struct device *dev,
 	return clk_prepare_enable(parent_clk);
 }
 
-static int __init exynos_arm64_cmu_prepare_pm(struct device *dev,
+static int exynos_arm64_cmu_prepare_pm(struct device *dev,
 		const struct samsung_cmu_info *cmu)
 {
 	struct exynos_arm64_cmu_data *data = dev_get_drvdata(dev);
@@ -243,7 +243,7 @@ free_clk_save:
  * 2. Set initial registers configuration for @cmu CMU clocks
  * 3. Register @cmu CMU clocks using Samsung clock framework API
  */
-void __init exynos_arm64_register_cmu(struct device *dev,
+void exynos_arm64_register_cmu(struct device *dev,
 		struct device_node *np, const struct samsung_cmu_info *cmu)
 {
 	int err;
@@ -272,7 +272,7 @@ void __init exynos_arm64_register_cmu(struct device *dev,
  *
  * Return: 0 on success, or negative error code on error.
  */
-int __init exynos_arm64_register_cmu_pm(struct platform_device *pdev,
+int exynos_arm64_register_cmu_pm(struct platform_device *pdev,
 					bool init_clk_regs)
 {
 	const struct samsung_cmu_info *cmu;

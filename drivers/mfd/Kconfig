@@ -1422,6 +1422,24 @@ config MFD_SEC_CORE
 	select MFD_CORE
 	select REGMAP_IRQ
 
+config MFD_S2MPW03
+	tristate "Samsung S2MPW03 wearable PMIC (via ACPM)"
+	depends on EXYNOS_ACPM_PROTOCOL
+	depends on OF
+	select MFD_CORE
+	select REGMAP
+	help
+	  Support for the Samsung S2MPW03 power management IC used with the
+	  Exynos W920 (Exynos5515) in the Galaxy Watch4 and Watch FE. The
+	  PMIC sits on an I3C bus owned by the APM co-processor and is
+	  reached through the ACPM firmware. This driver provides register
+	  access; enable the charger and fuel gauge drivers for the functions.
+
+	  The module refuses all register writes unless it is loaded with
+	  read_only=0, and has to be loaded by hand. Its other parameters
+	  allow single writes that the charger, the fuel gauge, the
+	  vibration motor or the sensors need.
+
 config MFD_SEC_ACPM
 	tristate "Samsung Electronics S2MPG1x PMICs"
 	depends on EXYNOS_ACPM_PROTOCOL

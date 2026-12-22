@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Samsung Galaxy Watch FE (lucky7) audio: speaker and two digital
+ * microphones on the AUD9001X codec block of the S2MPW03 PMIC, connected
+ * to ABOX UAIF0 (I2S) with the codec MCLK on gpb0-0.
+ *
+ * Checked against the board part of the stock device tree (R861XXS2CZG3).
+ *
+ * Copyright (c) 2026 Vicy-DE <maier_victor@web.de>
+ */
+
+/ {
+	aud9001x: audio-codec {
+		compatible = "samsung,aud9001x";
+		#sound-dai-cells = <0>;
+
+		clocks = <&cmu_dpu_aud CLK_DOUT_DPU_AUD_MCLK>;
+		clock-names = "mclk";
+
+		/* ACPM channel of the S2MPW03; the driver finds the ACPM node */
+		samsung,acpm-chan-id = <2>;
+		samsung,speedy-channel = <0>;
+
+		/* clock of the digital microphones, 32 * 48 kHz */
+		dmic-clk = <1536000>;
+
+		/*
+		 * Supplies of the stock device tree: "vdd_ldo26" is LDO26
+		 * (PMIC 0x45), "vdd_codec" is the boost converter BST2 (PMIC
+		 * 0x25) for the speaker amplifier. They are not connected
+		 * to the regulator driver yet: the codec driver switches the
+		 * enable bits itself, see its parameters read_only and
+		 * allow_bst2.
+		 */
+	};
+
+	sound {
+		compatible = "samsung,lucky7-audio";
+		model = "lucky7";
+		samsung,audio-cpu = <&abox>;
+		samsung,audio-codec = <&aud9001x>;
+	};
+};
