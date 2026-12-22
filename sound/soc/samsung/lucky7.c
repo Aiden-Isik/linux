@@ -69,7 +69,7 @@ static int lucky7_probe(struct platform_device *pdev)
 	link->num_cpus = 1;
 	link->platforms = &dlc[2];
 	link->num_platforms = 1;
-	/* TODO live-dt: check the DAI format of the stock sound node */
+	/* I2S, nothing inverted, like uaif0 in the stock device tree */
 	link->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
 			SND_SOC_DAIFMT_CBC_CFC;
 
