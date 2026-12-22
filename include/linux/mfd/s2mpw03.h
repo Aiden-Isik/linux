@@ -153,6 +153,12 @@ enum s2mpw03_pmic_reg {
 #define S2MPW03_CHG_REG_INT3M		0x06
 #define S2MPW03_CHG_REG_INT4M		0x07
 
+/* FG block: what the core has to know (the rest is private to the gauge) */
+#define S2MPW03_FG_REG_INT		0x02
+#define S2MPW03_FG_REG_MONOUT_CFG	0x19
+#define S2MPW03_FG_MONOUT_SEL		GENMASK(3, 0)
+#define S2MPW03_FG_MONOUT_SEL_RCUR	5	/* battery current */
+
 /*
  * Interrupts of the MFD core interrupt domain: hwirq = group * 8 + bit,
  * groups are PMIC INT1..INT3 (0..2) and CHG INT1..INT4 (3..6).
