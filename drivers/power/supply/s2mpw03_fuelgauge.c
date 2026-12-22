@@ -102,7 +102,6 @@ struct s2mpw03_fuelgauge {
 	struct power_supply *psy;
 	struct delayed_work work;
 	struct mutex lock;
-	bool stopping;
 
 	/* platform data */
 	int pdata_capacity_max;
@@ -148,7 +147,7 @@ static int s2mpw03_fg_read(struct s2mpw03_fuelgauge *fg, unsigned int reg,
 {
 	int ret = regmap_read(fg->fg, reg, val);
 
-	if (ret)
+	if (ret && !fg->errors)	/* once, not on every poll */
 		dev_err_ratelimited(fg->dev, "FG 0x%02x read failed: %d\n", reg, ret);
 	return ret;
 }
@@ -158,7 +157,7 @@ static int s2mpw03_fg_bulk_read(struct s2mpw03_fuelgauge *fg, unsigned int reg,
 {
 	int ret = regmap_bulk_read(fg->fg, reg, buf, len);
 
-	if (ret)
+	if (ret && !fg->errors)	/* once, not on every poll */
 		dev_err_ratelimited(fg->dev, "FG 0x%02x read (%zu) failed: %d\n",
 				    reg, len, ret);
 	return ret;
@@ -541,8 +540,7 @@ static bool s2mpw03_fg_poll(struct s2mpw03_fuelgauge *fg, int chg_status)
 
 static void s2mpw03_fg_kick(struct s2mpw03_fuelgauge *fg, unsigned int delay_ms)
 {
-	if (READ_ONCE(fg->stopping))
-		return;
+	/* does nothing once s2mpw03_fg_stop() has disabled the work */
 	mod_delayed_work(system_freezable_wq, &fg->work, msecs_to_jiffies(delay_ms));
 }
 
@@ -564,9 +562,7 @@ static void s2mpw03_fg_work(struct work_struct *work)
 	if (changed)
 		power_supply_changed(fg->psy);
 
-	if (!READ_ONCE(fg->stopping))
-		queue_delayed_work(system_freezable_wq, &fg->work,
-				   msecs_to_jiffies(next));
+	queue_delayed_work(system_freezable_wq, &fg->work, msecs_to_jiffies(next));
 }
 
 static void s2mpw03_fg_external_power_changed(struct power_supply *psy)
@@ -713,8 +709,7 @@ static void s2mpw03_fg_stop(void *data)
 {
 	struct s2mpw03_fuelgauge *fg = data;
 
-	WRITE_ONCE(fg->stopping, true);
-	cancel_delayed_work_sync(&fg->work);
+	disable_delayed_work_sync(&fg->work);
 }
 
 static int s2mpw03_fg_probe(struct platform_device *pdev)
