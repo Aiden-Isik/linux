@@ -270,6 +270,8 @@ struct s2mpw03_charger {
 	bool temp_seen;			/* there is a last value */
 	bool temp_ok;			/* and it is a good one, from this poll */
 	bool temp_moves;		/* not stuck at one value */
+	bool hot;			/* was above temp_pause, not yet at temp_resume */
+	bool cold;			/* the same at the lower end */
 
 	/* supervision */
 	bool boot_en_chg;		/* EN_CHG as the bootloader left it */
@@ -313,6 +315,20 @@ static int s2mpw03c_get_temp_chan(struct s2mpw03_charger *chg)
 }
 
 /*
+ * Keep this apart from the reason to stop: another one, like a read error, may
+ * come in between and must not end the hysteresis. No good value, no change.
+ */
+static void s2mpw03c_temp_range(struct s2mpw03_charger *chg)
+{
+	if (!chg->temp_ok)
+		return;
+	chg->hot = chg->temp > 100 * (chg->hot ? READ_ONCE(temp_resume) :
+						 READ_ONCE(temp_pause));
+	chg->cold = chg->temp < (chg->cold ? S2MPW03C_TEMP_MIN_RESUME :
+					     S2MPW03C_TEMP_MIN);
+}
+
+/*
  * A sensor that always has the same value proves nothing, so remember whether
  * it ever changed. A jump is taken for an error once, the next value counts.
  */
@@ -351,6 +367,7 @@ static void s2mpw03c_read_temp(struct s2mpw03_charger *chg)
 		dev_info(chg->dev, "battery temperature sensor works, %d mC\n", temp);
 		chg->temp_moves = true;
 	}
+	s2mpw03c_temp_range(chg);
 }
 
 static int s2mpw03c_read_snap(struct s2mpw03_charger *chg, u8 *snap)
@@ -502,11 +519,9 @@ static enum s2mpw03c_stop s2mpw03c_check(struct s2mpw03_charger *chg, const u8 *
 	if (chg->temp_chan) {
 		if (!chg->temp_ok)
 			return STOP_TEMP;
-		if (chg->temp < (chg->stop == STOP_COLD ? S2MPW03C_TEMP_MIN_RESUME :
-							  S2MPW03C_TEMP_MIN))
+		if (chg->cold)
 			return STOP_COLD;
-		if (chg->temp > 100 * (chg->stop == STOP_HOT ? READ_ONCE(temp_resume) :
-							       READ_ONCE(temp_pause)))
+		if (chg->hot)
 			return STOP_HOT;
 	}
 
@@ -689,6 +704,9 @@ static bool s2mpw03c_update(struct s2mpw03_charger *chg)
 	if (input != old_input) {
 		s2mpw03c_new_charge(chg, S2MPW03C_CHG_TIME_S);
 		chg->inhibit = false;
+		chg->hot = false;
+		chg->cold = false;
+		s2mpw03c_temp_range(chg);
 		s2mpw03c_set_stop(chg, STOP_NONE);
 	}
 
