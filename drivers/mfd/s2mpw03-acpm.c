@@ -108,6 +108,10 @@ struct s2mpw03_dev {
 	unsigned long retry_at;		/* ... until then, if writes are enabled */
 	bool powering_off;		/* in the power off handler */
 
+	bool src_valid;			/* the next two were read at probe */
+	unsigned int pwronsrc;
+	unsigned int offsrc;
+
 	struct regmap *top;
 	struct regmap *pmic;
 	struct regmap *rtc;
@@ -440,6 +444,10 @@ static void s2mpw03_log_power_state(struct s2mpw03_dev *s2m)
 		return;
 	}
 
+	s2m->pwronsrc = on;
+	s2m->offsrc = off;
+	s2m->src_valid = true;
+
 	for (i = 0; i < 8; i++) {
 		if (on & BIT(i)) {
 			strlcat(on_names, " ", sizeof(on_names));
@@ -456,6 +464,32 @@ static void s2mpw03_log_power_state(struct s2mpw03_dev *s2m)
 		 rtc & S2MPW03_RTC_SMPL_EN ? "on" : "off",
 		 rtc & S2MPW03_RTC_WTSR_EN ? "on" : "off");
 }
+
+/* As read at probe, for userspace: is this a start by the charger input? */
+static ssize_t pwronsrc_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct s2mpw03_dev *s2m = dev_get_drvdata(dev);
+
+	return s2m->src_valid ? sysfs_emit(buf, "0x%02x\n", s2m->pwronsrc) : -ENODATA;
+}
+static DEVICE_ATTR_RO(pwronsrc);
+
+static ssize_t offsrc_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct s2mpw03_dev *s2m = dev_get_drvdata(dev);
+
+	return s2m->src_valid ? sysfs_emit(buf, "0x%02x\n", s2m->offsrc) : -ENODATA;
+}
+static DEVICE_ATTR_RO(offsrc);
+
+static struct attribute *s2mpw03_attrs[] = {
+	&dev_attr_pwronsrc.attr,
+	&dev_attr_offsrc.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(s2mpw03);
 
 /*
  * The last step that may sleep before the power is cut. Drivers have been shut
@@ -592,6 +626,7 @@ static struct platform_driver s2mpw03_driver = {
 	.driver = {
 		.name = "s2mpw03-acpm",
 		.of_match_table = s2mpw03_of_match,
+		.dev_groups = s2mpw03_groups,
 	},
 	.probe = s2mpw03_probe,
 };
