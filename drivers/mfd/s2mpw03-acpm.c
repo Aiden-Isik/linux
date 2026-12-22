@@ -17,11 +17,14 @@
  *                 driver needs it to read the battery current.
  *   chg_switch=1  as above, except for one bit: CHG CTRL1 0x0c bit 7, charging
  *                 on or off. The charger driver needs it to supervise.
+ *   ldo20=1      as above, except for the supply of the vibration motor: PMIC
+ *                 0x3f, from 0x30 (off, 3.0 V) to 0xf0 (on, 3.0 V) and back.
+ *                 If the register holds anything else it is left alone.
  *   read_only=0   writes are passed on (and logged).
  *
  * The PMIC interrupt is not used: its mask registers stay as the bootloader
- * left them and the cells poll. Regulators and RTC have no cells (their vendor
- * drivers write to the PMIC at probe).
+ * left them and the cells poll. The RTC has no cell (its vendor driver writes to
+ * the PMIC at probe), the regulators have one only with ldo20=1.
  *
  * SMPL (power up again after a short loss of power) and WTSR (after a watchdog
  * reset) live in the RTC block, register 0x01. Samsung's RTC driver switches
@@ -53,6 +56,7 @@
 #include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/string.h>
+#include <linux/string_choices.h>
 
 #define ACPM_ADDR_BITS		8
 #define ACPM_MAX_BULK_DATA	8
@@ -78,6 +82,11 @@ static bool chg_switch;
 module_param(chg_switch, bool, 0444);
 MODULE_PARM_DESC(chg_switch,
 		 "With read_only=1, still allow to switch charging on and off, CHG 0x0c bit 7 (default: 0)");
+
+static bool ldo20;
+module_param(ldo20, bool, 0444);
+MODULE_PARM_DESC(ldo20,
+		 "Offer LDO20 (vibration motor) as a regulator and, with read_only=1, still allow to switch it: PMIC 0x3f between 0x30 and 0xf0 (default: 0)");
 
 static bool poweroff_clear_smpl = true;
 module_param(poweroff_clear_smpl, bool, 0444);
@@ -121,16 +130,16 @@ struct s2mpw03_dev {
 /* ACPM regmap bus (same scheme as drivers/mfd/sec-acpm.c)                 */
 /* ---------------------------------------------------------------------- */
 
-/* May the charger driver switch charging on and off? */
-static bool s2mpw03_may_supervise(void)
+/* Does a driver switch something that it has to be able to switch off again? */
+static bool s2mpw03_must_retry(void)
 {
-	return !read_only || chg_switch;
+	return !read_only || chg_switch || ldo20;
 }
 
 /*
  * bus_lock held. Count errors in a row, stop talking to a PMIC that is gone.
- * For good in read-only mode. If the charger may be supervised, leaving it
- * alone for ever is worse than a retry.
+ * For good in read-only mode. If the charger or LDO20 may be switched, leaving
+ * them alone for ever is worse than a retry.
  */
 static int s2mpw03_bus_result(struct s2mpw03_dev *s2m, int ret)
 {
@@ -145,7 +154,7 @@ static int s2mpw03_bus_result(struct s2mpw03_dev *s2m, int ret)
 	if (!s2m->dead && ++s2m->errors >= S2MPW03_MAX_ERRORS) {
 		s2m->dead = true;
 		s2m->retry_at = jiffies + S2MPW03_RETRY_S * HZ;
-		if (!s2mpw03_may_supervise())
+		if (!s2mpw03_must_retry())
 			dev_err(s2m->dev,
 				"%u failed transfers in a row (last: %d), giving up until the module is reloaded\n",
 				s2m->errors, ret);
@@ -162,7 +171,7 @@ static bool s2mpw03_bus_dead(struct s2mpw03_dev *s2m)
 {
 	if (!s2m->dead)
 		return false;
-	if (!s2mpw03_may_supervise() || time_before(jiffies, s2m->retry_at))
+	if (!s2mpw03_must_retry() || time_before(jiffies, s2m->retry_at))
 		return true;
 	s2m->retry_at = jiffies + S2MPW03_RETRY_S * HZ;
 	return false;
@@ -193,7 +202,7 @@ static bool s2mpw03_range_has_int_reg(u8 type, unsigned int reg, size_t n)
 	return false;
 }
 
-/* The three writes that can be allowed in read-only mode, see the top comment */
+/* The writes that can be allowed in read-only mode, see the top comment */
 static bool s2mpw03_is_smpl_clear(const struct s2mpw03_dev *s2m, u8 type,
 				  unsigned int reg, unsigned int mask,
 				  unsigned int val)
@@ -213,6 +222,65 @@ static bool s2mpw03_is_chg_switch(u8 type, unsigned int reg, unsigned int mask)
 {
 	return type == S2MPW03_TYPE_CHG && reg == S2MPW03_CHG_REG_CTRL1 &&
 	       mask == S2MPW03_CHG_CTRL1_EN_CHG;
+}
+
+static bool s2mpw03_is_ldo20_switch(u8 type, unsigned int reg, unsigned int mask,
+				    unsigned int val)
+{
+	return type == S2MPW03_TYPE_PMIC && reg == S2MPW03_PMIC_REG_L20CTRL &&
+	       mask == S2MPW03_ENABLE_MASK && (!val || val == S2MPW03_ENABLE_MASK);
+}
+
+/*
+ * bus_lock held. Writes the whole register, so that nothing but the two known
+ * values can get there, and only if one of them is there already.
+ */
+static int s2mpw03_ldo20_switch(struct s2mpw03_acpm_bus *ctx, bool on)
+{
+	const u8 reg = S2MPW03_PMIC_REG_L20CTRL;
+	const u8 val = on ? S2MPW03_LDO20_ON : S2MPW03_LDO20_OFF;
+	struct s2mpw03_dev *s2m = ctx->s2m;
+	const struct acpm_pmic_ops *ops = &s2m->acpm->ops->pmic;
+	u8 now;
+	int ret;
+
+	ret = s2mpw03_bus_result(s2m, ops->read_reg(s2m->acpm, s2m->acpm_chan_id,
+						    ctx->type, reg,
+						    ctx->speedy_channel, &now));
+	if (ret)
+		return ret;
+	if (now != S2MPW03_LDO20_ON && now != S2MPW03_LDO20_OFF) {
+		dev_err_ratelimited(s2m->dev,
+				    "LDO20 not switched %s: 0x%02x is 0x%02x\n",
+				    str_on_off(on), reg, now);
+		return -EPERM;
+	}
+	if (now == val)
+		return 0;
+
+	dev_info(s2m->dev, "write %s 0x%02x = 0x%02x\n", ctx->name, reg, val);
+	ret = s2mpw03_bus_result(s2m, ops->write_reg(s2m->acpm, s2m->acpm_chan_id,
+						     ctx->type, reg,
+						     ctx->speedy_channel, val));
+	if (!ret)
+		ret = s2mpw03_bus_result(s2m, ops->read_reg(s2m->acpm,
+							    s2m->acpm_chan_id,
+							    ctx->type, reg,
+							    ctx->speedy_channel,
+							    &now));
+	if (!ret && now != val)
+		ret = -EIO;
+	if (!ret)
+		return 0;
+
+	dev_err(s2m->dev, "LDO20 not switched %s: %d\n", str_on_off(on), ret);
+	/* it may be on all the same, and nobody would switch it off */
+	if (on)
+		s2mpw03_bus_result(s2m, ops->write_reg(s2m->acpm, s2m->acpm_chan_id,
+						       ctx->type, reg,
+						       ctx->speedy_channel,
+						       S2MPW03_LDO20_OFF));
+	return ret;
 }
 
 static int s2mpw03_acpm_bus_write(void *context, const void *data, size_t count)
@@ -290,9 +358,10 @@ static int s2mpw03_acpm_bus_update_bits(void *context, unsigned int reg,
 	struct s2mpw03_dev *s2m = ctx->s2m;
 	const struct acpm_pmic_ops *ops = &s2m->acpm->ops->pmic;
 	bool monout = s2mpw03_is_monout_select(ctx->type, reg, mask);
+	bool motor = ldo20 && s2mpw03_is_ldo20_switch(ctx->type, reg, mask, val);
 	int ret;
 
-	if (read_only && !(fg_monout && monout) &&
+	if (read_only && !motor && !(fg_monout && monout) &&
 	    !(chg_switch && s2mpw03_is_chg_switch(ctx->type, reg, mask)) &&
 	    !s2mpw03_is_smpl_clear(s2m, ctx->type, reg, mask, val)) {
 		dev_info_ratelimited(s2m->dev,
@@ -304,6 +373,8 @@ static int s2mpw03_acpm_bus_update_bits(void *context, unsigned int reg,
 	guard(mutex)(&s2m->bus_lock);
 	if (s2mpw03_bus_dead(s2m))
 		return -EIO;
+	if (motor)
+		return s2mpw03_ldo20_switch(ctx, val);
 
 	/* the gauge driver selects its input before every current reading */
 	if (!monout)
@@ -400,6 +471,11 @@ static const struct mfd_cell s2mpw03_devs[] = {
 		    "samsung,s2mpw03-charger"),
 	MFD_CELL_OF("s2mpw03-power-key", NULL, NULL, 0, 0,
 		    "samsung,s2mpw03-power-key"),
+};
+
+/* registers what the "regulators" node describes */
+static const struct mfd_cell s2mpw03_regulator_devs[] = {
+	MFD_CELL_NAME("s2mpw03-regulator"),
 };
 
 /* Log a register range (not the INT registers, reading clears them) */
@@ -531,10 +607,11 @@ static int s2mpw03_probe(struct platform_device *pdev)
 	mutex_init(&s2m->bus_lock);
 	platform_set_drvdata(pdev, s2m);
 
-	dev_info(dev, "mode: %s%s%s\n",
+	dev_info(dev, "mode: %s%s%s%s\n",
 		 read_only ? "READ-ONLY" : "WRITES ENABLED",
 		 read_only && fg_monout ? " except FG monitor select" : "",
-		 read_only && chg_switch ? " except charging on/off" : "");
+		 read_only && chg_switch ? " except charging on/off" : "",
+		 read_only && ldo20 ? " except LDO20 on/off" : "");
 
 	/* The PMIC node is a child of the ACPM node, as for s2mpg10 */
 	s2m->acpm = devm_acpm_get_by_node(dev, dev->parent->of_node);
@@ -612,6 +689,15 @@ static int s2mpw03_probe(struct platform_device *pdev)
 				   ARRAY_SIZE(s2mpw03_devs), NULL, 0, NULL);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to add MFD cells\n");
+
+	if (ldo20) {
+		ret = devm_mfd_add_devices(dev, PLATFORM_DEVID_NONE,
+					   s2mpw03_regulator_devs,
+					   ARRAY_SIZE(s2mpw03_regulator_devs),
+					   NULL, 0, NULL);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to add the regulator cell\n");
+	}
 
 	return 0;
 }

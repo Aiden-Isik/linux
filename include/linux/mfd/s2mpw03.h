@@ -291,6 +291,9 @@ enum s2mpw03_regulators {
 #define S2MPW03_BST_VSEL_MASK		0x07
 #define S2MPW03_ENABLE_SHIFT		6
 #define S2MPW03_ENABLE_MASK		(0x03 << S2MPW03_ENABLE_SHIFT)
+/* L20CTRL at 3.0 V, the supply of the vibration motor on lucky7 */
+#define S2MPW03_LDO20_OFF		0x30
+#define S2MPW03_LDO20_ON		0xf0
 
 /* Regulator enable times, in us */
 #define S2MPW03_ENABLE_TIME_LDO		128
