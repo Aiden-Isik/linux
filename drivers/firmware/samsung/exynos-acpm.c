@@ -115,15 +115,19 @@ struct acpm_queue {
  * @rxcnt:	expected length of the response in 32-bit words.
  * @completed:	flag indicating if the firmware response has been fully
  *		processed.
+ * @given_up:	the message timed out, its response is not wanted any more.
  */
 struct acpm_rx_data {
 	u32 *cmd __counted_by_ptr(cmdcnt);
 	size_t cmdcnt;
 	size_t rxcnt;
 	bool completed;
+	bool given_up;
 };
 
 #define ACPM_SEQNUM_MAX    64
+/* sequence numbers that only urgent messages may use */
+#define ACPM_SEQNUM_RESERVE	8
 
 /**
  * struct acpm_chan - driver internal representation of a channel.
@@ -146,6 +150,8 @@ struct acpm_rx_data {
  * @poll_completion:	indicates if the transfer needs to be polled for
  *			completion or interrupt mode is used.
  * @started:	a message was sent on this channel. Protected by @tx_lock.
+ * @given_up:	number of messages that timed out and whose response has not
+ *		arrived yet. Protected by @rx_lock.
  * @bitmap_seqnum: bitmap that tracks the messages on the TX/RX queues.
  * @rx_data:	internal buffer used to drain the RX queue.
  */
@@ -164,6 +170,7 @@ struct acpm_chan {
 	u8 id;
 	bool poll_completion;
 	bool started;
+	unsigned int given_up;
 
 	DECLARE_BITMAP(bitmap_seqnum, ACPM_SEQNUM_MAX - 1);
 	struct acpm_rx_data rx_data[ACPM_SEQNUM_MAX];
@@ -276,7 +283,12 @@ static int acpm_get_rx(struct acpm_chan *achan, const struct acpm_xfer *xfer,
 		seqnum = rx_seqnum - 1;
 		rx_data = &achan->rx_data[seqnum];
 
-		if (rx_data->rxcnt) {
+		if (rx_data->given_up) {
+			/* Nobody waits any more, the number is free again. */
+			rx_data->given_up = false;
+			WRITE_ONCE(achan->given_up, achan->given_up - 1);
+			clear_bit_unlock(seqnum, achan->bitmap_seqnum);
+		} else if (rx_data->rxcnt) {
 			if (rx_seqnum == tx_seqnum) {
 				__ioread32_copy(xfer->rxd, addr, xfer->rxcnt);
 				/*
@@ -322,6 +334,30 @@ static int acpm_get_rx(struct acpm_chan *achan, const struct acpm_xfer *xfer,
 }
 
 /**
+ * acpm_give_up() - stop waiting for a response.
+ * @achan:	ACPM channel info.
+ * @seqnum:	sequence number of the message.
+ *
+ * The sequence number stays in use until the late response arrives, otherwise
+ * that response could be taken for the answer to another message.
+ *
+ * Return: true if the response has arrived in the meantime.
+ */
+static bool acpm_give_up(struct acpm_chan *achan, u32 seqnum)
+{
+	struct acpm_rx_data *rx_data = &achan->rx_data[seqnum - 1];
+
+	guard(mutex)(&achan->rx_lock);
+
+	if (rx_data->completed)
+		return true;
+
+	rx_data->given_up = true;
+	WRITE_ONCE(achan->given_up, achan->given_up + 1);
+	return false;
+}
+
+/**
  * acpm_dequeue_by_polling() - RX dequeue by polling.
  * @achan:	ACPM channel info.
  * @xfer:	reference to the transfer being waited for.
@@ -343,7 +379,7 @@ static int acpm_dequeue_by_polling(struct acpm_chan *achan,
 	do {
 		ret = acpm_get_rx(achan, xfer, &native_match);
 		if (ret)
-			return ret;
+			break;
 
 		/*
 		 * Safely check if our specific transaction has been processed.
@@ -365,10 +401,28 @@ static int acpm_dequeue_by_polling(struct acpm_chan *achan,
 		udelay(20);
 	} while (ktime_before(ktime_get(), timeout));
 
+	/* Another thread may have drained the queue since the last look. */
+	if (acpm_give_up(achan, seqnum)) {
+		acpm_get_saved_rx(achan, xfer, seqnum);
+		clear_bit_unlock(seqnum - 1, achan->bitmap_seqnum);
+		return 0;
+	}
+	if (ret)
+		return ret;
+
 	dev_err(dev, "Timeout! ch:%u s:%u bitmap:%lx.\n",
 		achan->id, seqnum, achan->bitmap_seqnum[0]);
 
 	return -ETIME;
+}
+
+/* Messages that somebody waits for. */
+static unsigned int acpm_in_flight(struct acpm_chan *achan)
+{
+	unsigned int used = bitmap_weight(achan->bitmap_seqnum, ACPM_SEQNUM_MAX - 1);
+	unsigned int given_up = READ_ONCE(achan->given_up);
+
+	return used > given_up ? used - given_up : 0;
 }
 
 /**
@@ -388,8 +442,21 @@ static int acpm_wait_for_queue_slots(struct acpm_chan *achan, u32 next_tx_front)
 	 * least one element between them. Only meaningful while responses are
 	 * outstanding: the bootloader may have left the two queues at
 	 * unrelated indexes.
+	 *
+	 * A response that never arrives leaves RX front behind for good, so
+	 * after a timeout count the messages instead. Should too many late
+	 * responses arrive at once, the oldest of them are overwritten and
+	 * count as lost, but none is taken for another one.
 	 */
-	if (!bitmap_empty(achan->bitmap_seqnum, ACPM_SEQNUM_MAX - 1)) {
+	if (READ_ONCE(achan->given_up)) {
+		ret = read_poll_timeout(acpm_in_flight, val,
+					val < achan->qlen - 1, 20,
+					ACPM_TX_TIMEOUT_US, false, achan);
+		if (ret) {
+			dev_err(achan->acpm->dev, "Too many messages without a response.\n");
+			return ret;
+		}
+	} else if (!bitmap_empty(achan->bitmap_seqnum, ACPM_SEQNUM_MAX - 1)) {
 		ret = readl_poll_timeout(achan->rx.front, val,
 					 next_tx_front != val, 0,
 					 ACPM_TX_TIMEOUT_US);
@@ -422,6 +489,21 @@ static int acpm_prepare_xfer(struct acpm_chan *achan,
 	u32 *txd = (u32 *)xfer->txd;
 	unsigned long size = ACPM_SEQNUM_MAX - 1;
 	unsigned long bit = achan->seqnum;
+	unsigned int num_free;
+	bool native_match;
+
+	if (READ_ONCE(achan->given_up)) {
+		/* Late responses may be waiting, they free their numbers. */
+		acpm_get_rx(achan, xfer, &native_match);
+
+		num_free = size - bitmap_weight(achan->bitmap_seqnum, size);
+		if (num_free <= ACPM_SEQNUM_RESERVE && !xfer->urgent) {
+			dev_err_ratelimited(achan->acpm->dev,
+					    "ch:%u %u responses missing, reads refused, the last numbers are for writes\n",
+					    achan->id, achan->given_up);
+			return -EBUSY;
+		}
+	}
 
 	bit = find_next_zero_bit(achan->bitmap_seqnum, size, bit);
 	if (bit >= size) {
@@ -560,8 +642,11 @@ int acpm_do_xfer(struct acpm_handle *handle, const struct acpm_xfer *xfer)
 		writel(idx, achan->tx.front);
 
 		ret = mbox_send_message(achan->chan, (void *)&msg);
-		if (ret < 0)
+		if (ret < 0) {
+			/* It is in the queue, the next doorbell can send it. */
+			acpm_give_up(achan, achan->seqnum);
 			return ret;
+		}
 
 		mbox_client_txdone(achan->chan, 0);
 	}
@@ -585,6 +670,7 @@ void acpm_set_xfer(struct acpm_xfer *xfer, u32 *cmd, size_t cmdcnt,
 	xfer->acpm_chan_id = acpm_chan_id;
 	xfer->txcnt = cmdcnt;
 	xfer->txd = cmd;
+	xfer->urgent = false;
 
 	if (response) {
 		xfer->rxcnt = cmdcnt;
