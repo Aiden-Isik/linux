@@ -12,16 +12,21 @@
  * power-up starts with the defaults of its OTP firmware: watchdog on (flag
  * register 0), Vout 5.0 V, AP mode 0.
  *
- * Without a kick the pad stops the power about 150 s after placing and does
- * not start again until the watch is lifted. The driver writes the kick, bit 7
- * of the command register, and with rx_id= the packet that tells the pad the
- * id of the watch, as the vendor's driver does; nothing else. Output voltage and
- * current, AP mode, flags, interrupts and the enable pin are left alone.
+ * By default the driver only reads, and the pad stops the power about 150 s
+ * after placing and does not start again until the watch is lifted or the pad
+ * loses its mains. Two writes of the vendor's driver can be switched on:
+ *   kick_ms=10000  watchdog kick, bit 7 of the command register. Alone it is
+ *                  not enough, the pad stopped after 162 s.
+ *   rx_id=0x56     packet that tells the pad the id of the watch. With both
+ *                  the pad stayed on for 10 minutes, the length of the test.
+ * Nothing else is written. Output voltage and current, AP mode, flags,
+ * interrupts and the enable pin are left alone.
  *
- * The kick is meant to be a protection: it stops, and with it the charging,
- * when the system hangs or sleeps, when battery or charger cannot be read, at
- * the limits for temperature and charge level and after a longest time. After
- * a stop it stays off until the watch has left the pad.
+ * Both writes stop when battery or charger cannot be read, at the limits for
+ * temperature and charge level and after a longest time, until the watch has
+ * left the pad. It is not known whether that also ends the charging once the
+ * id has been sent, so do not take these limits for a protection of the
+ * battery: that is the job of the charger driver.
  *
  *   wireless-charger@61 {
  *       compatible = "idt,p9222";
@@ -86,9 +91,9 @@ module_param(poll_ms, uint, 0644);
 MODULE_PARM_DESC(poll_ms, "Slow poll interval in ms (default 5000, min 500)");
 
 /* vendor: with every run of its battery monitor, 10 s awake, 20 s asleep */
-static unsigned int kick_ms = 10000;
+static unsigned int kick_ms;
 module_param(kick_ms, uint, 0644);
-MODULE_PARM_DESC(kick_ms, "Interval of the watchdog kick in ms (default 10000, 0 = never write)");
+MODULE_PARM_DESC(kick_ms, "Interval of the watchdog kick in ms (stock 10000, default 0 = never kick)");
 
 /* vendor: "p9222,rx_id", sent 29 times, every 500 ms, once the TX id is known */
 static unsigned int rx_id;
