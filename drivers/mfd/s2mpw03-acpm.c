@@ -20,11 +20,13 @@
  *   ldo20=1      as above, except for the supply of the vibration motor: PMIC
  *                 0x3f, from 0x30 (off, 3.0 V) to 0xf0 (on, 3.0 V) and back.
  *                 If the register holds anything else it is left alone.
+ *   ldo24=1       the same for the supply of the sensors: PMIC 0x43, from 0x2c
+ *                 (off, 1.8 V) to 0xec (on, 1.8 V, as stock) and back.
  *   read_only=0   writes are passed on (and logged).
  *
  * The PMIC interrupt is not used: its mask registers stay as the bootloader
  * left them and the cells poll. The RTC has no cell (its vendor driver writes to
- * the PMIC at probe), the regulators have one only with ldo20=1.
+ * the PMIC at probe), the regulators have one only with ldo20=1 or ldo24=1.
  *
  * SMPL (power up again after a short loss of power) and WTSR (after a watchdog
  * reset) live in the RTC block, register 0x01. Samsung's RTC driver switches
@@ -88,6 +90,23 @@ module_param(ldo20, bool, 0444);
 MODULE_PARM_DESC(ldo20,
 		 "Offer LDO20 (vibration motor) as a regulator and, with read_only=1, still allow to switch it: PMIC 0x3f between 0x30 and 0xf0 (default: 0)");
 
+static bool ldo24;
+module_param(ldo24, bool, 0444);
+MODULE_PARM_DESC(ldo24,
+		 "Offer LDO24 (sensors) as a regulator and, with read_only=1, still allow to switch it: PMIC 0x43 between 0x2c and 0xec (default: 0)");
+
+/* Supplies that may be switched in read-only mode, each between two values */
+static const struct s2mpw03_switch {
+	const char *name;
+	const bool *allowed;
+	u8 reg;
+	u8 off;
+	u8 on;
+} s2mpw03_switches[] = {
+	{ "LDO20", &ldo20, S2MPW03_PMIC_REG_L20CTRL, S2MPW03_LDO20_OFF, S2MPW03_LDO20_ON },
+	{ "LDO24", &ldo24, S2MPW03_PMIC_REG_L24CTRL, S2MPW03_LDO24_OFF, S2MPW03_LDO24_ON },
+};
+
 static bool poweroff_clear_smpl = true;
 module_param(poweroff_clear_smpl, bool, 0444);
 MODULE_PARM_DESC(poweroff_clear_smpl,
@@ -133,13 +152,13 @@ struct s2mpw03_dev {
 /* Does a driver switch something that it has to be able to switch off again? */
 static bool s2mpw03_must_retry(void)
 {
-	return !read_only || chg_switch || ldo20;
+	return !read_only || chg_switch || ldo20 || ldo24;
 }
 
 /*
  * bus_lock held. Count errors in a row, stop talking to a PMIC that is gone.
- * For good in read-only mode. If the charger or LDO20 may be switched, leaving
- * them alone for ever is worse than a retry.
+ * For good in read-only mode. If the charger or a supply may be switched,
+ * leaving them alone for ever is worse than a retry.
  */
 static int s2mpw03_bus_result(struct s2mpw03_dev *s2m, int ret)
 {
@@ -224,21 +243,27 @@ static bool s2mpw03_is_chg_switch(u8 type, unsigned int reg, unsigned int mask)
 	       mask == S2MPW03_CHG_CTRL1_EN_CHG;
 }
 
-static bool s2mpw03_is_ldo20_switch(u8 type, unsigned int reg, unsigned int mask,
-				    unsigned int val)
+static const struct s2mpw03_switch *
+s2mpw03_find_switch(u8 type, unsigned int reg, unsigned int mask, unsigned int val)
 {
-	return type == S2MPW03_TYPE_PMIC && reg == S2MPW03_PMIC_REG_L20CTRL &&
-	       mask == S2MPW03_ENABLE_MASK && (!val || val == S2MPW03_ENABLE_MASK);
+	if (type != S2MPW03_TYPE_PMIC || mask != S2MPW03_ENABLE_MASK ||
+	    (val && val != S2MPW03_ENABLE_MASK))
+		return NULL;
+	for (int i = 0; i < ARRAY_SIZE(s2mpw03_switches); i++)
+		if (*s2mpw03_switches[i].allowed && s2mpw03_switches[i].reg == reg)
+			return &s2mpw03_switches[i];
+	return NULL;
 }
 
 /*
  * bus_lock held. Writes the whole register, so that nothing but the two known
  * values can get there, and only if one of them is there already.
  */
-static int s2mpw03_ldo20_switch(struct s2mpw03_acpm_bus *ctx, bool on)
+static int s2mpw03_switch_supply(struct s2mpw03_acpm_bus *ctx,
+				 const struct s2mpw03_switch *sw, bool on)
 {
-	const u8 reg = S2MPW03_PMIC_REG_L20CTRL;
-	const u8 val = on ? S2MPW03_LDO20_ON : S2MPW03_LDO20_OFF;
+	const u8 reg = sw->reg;
+	const u8 val = on ? sw->on : sw->off;
 	struct s2mpw03_dev *s2m = ctx->s2m;
 	const struct acpm_pmic_ops *ops = &s2m->acpm->ops->pmic;
 	u8 now;
@@ -249,10 +274,10 @@ static int s2mpw03_ldo20_switch(struct s2mpw03_acpm_bus *ctx, bool on)
 						    ctx->speedy_channel, &now));
 	if (ret)
 		return ret;
-	if (now != S2MPW03_LDO20_ON && now != S2MPW03_LDO20_OFF) {
+	if (now != sw->on && now != sw->off) {
 		dev_err_ratelimited(s2m->dev,
-				    "LDO20 not switched %s: 0x%02x is 0x%02x\n",
-				    str_on_off(on), reg, now);
+				    "%s not switched %s: 0x%02x is 0x%02x\n",
+				    sw->name, str_on_off(on), reg, now);
 		return -EPERM;
 	}
 	if (now == val)
@@ -273,13 +298,14 @@ static int s2mpw03_ldo20_switch(struct s2mpw03_acpm_bus *ctx, bool on)
 	if (!ret)
 		return 0;
 
-	dev_err(s2m->dev, "LDO20 not switched %s: %d\n", str_on_off(on), ret);
+	dev_err(s2m->dev, "%s not switched %s: %d\n", sw->name,
+		str_on_off(on), ret);
 	/* it may be on all the same, and nobody would switch it off */
 	if (on)
 		s2mpw03_bus_result(s2m, ops->write_reg(s2m->acpm, s2m->acpm_chan_id,
 						       ctx->type, reg,
 						       ctx->speedy_channel,
-						       S2MPW03_LDO20_OFF));
+						       sw->off));
 	return ret;
 }
 
@@ -358,10 +384,10 @@ static int s2mpw03_acpm_bus_update_bits(void *context, unsigned int reg,
 	struct s2mpw03_dev *s2m = ctx->s2m;
 	const struct acpm_pmic_ops *ops = &s2m->acpm->ops->pmic;
 	bool monout = s2mpw03_is_monout_select(ctx->type, reg, mask);
-	bool motor = ldo20 && s2mpw03_is_ldo20_switch(ctx->type, reg, mask, val);
+	const struct s2mpw03_switch *sw = s2mpw03_find_switch(ctx->type, reg, mask, val);
 	int ret;
 
-	if (read_only && !motor && !(fg_monout && monout) &&
+	if (read_only && !sw && !(fg_monout && monout) &&
 	    !(chg_switch && s2mpw03_is_chg_switch(ctx->type, reg, mask)) &&
 	    !s2mpw03_is_smpl_clear(s2m, ctx->type, reg, mask, val)) {
 		dev_info_ratelimited(s2m->dev,
@@ -373,8 +399,8 @@ static int s2mpw03_acpm_bus_update_bits(void *context, unsigned int reg,
 	guard(mutex)(&s2m->bus_lock);
 	if (s2mpw03_bus_dead(s2m))
 		return -EIO;
-	if (motor)
-		return s2mpw03_ldo20_switch(ctx, val);
+	if (sw)
+		return s2mpw03_switch_supply(ctx, sw, val);
 
 	/* the gauge driver selects its input before every current reading */
 	if (!monout)
@@ -607,11 +633,12 @@ static int s2mpw03_probe(struct platform_device *pdev)
 	mutex_init(&s2m->bus_lock);
 	platform_set_drvdata(pdev, s2m);
 
-	dev_info(dev, "mode: %s%s%s%s\n",
+	dev_info(dev, "mode: %s%s%s%s%s\n",
 		 read_only ? "READ-ONLY" : "WRITES ENABLED",
 		 read_only && fg_monout ? " except FG monitor select" : "",
 		 read_only && chg_switch ? " except charging on/off" : "",
-		 read_only && ldo20 ? " except LDO20 on/off" : "");
+		 read_only && ldo20 ? " except LDO20 on/off" : "",
+		 read_only && ldo24 ? " except LDO24 on/off" : "");
 
 	/* The PMIC node is a child of the ACPM node, as for s2mpg10 */
 	s2m->acpm = devm_acpm_get_by_node(dev, dev->parent->of_node);
@@ -690,7 +717,7 @@ static int s2mpw03_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to add MFD cells\n");
 
-	if (ldo20) {
+	if (ldo20 || ldo24) {
 		ret = devm_mfd_add_devices(dev, PLATFORM_DEVID_NONE,
 					   s2mpw03_regulator_devs,
 					   ARRAY_SIZE(s2mpw03_regulator_devs),

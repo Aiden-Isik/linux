@@ -1437,8 +1437,8 @@ config MFD_S2MPW03
 
 	  The module refuses all register writes unless it is loaded with
 	  read_only=0, and has to be loaded by hand. Its other parameters
-	  allow single writes that the charger, the fuel gauge or the
-	  vibration motor need.
+	  allow single writes that the charger, the fuel gauge, the
+	  vibration motor or the sensors need.
 
 config MFD_SEC_ACPM
 	tristate "Samsung Electronics S2MPG1x PMICs"
