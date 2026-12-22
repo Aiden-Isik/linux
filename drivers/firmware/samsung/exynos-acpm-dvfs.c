@@ -7,6 +7,7 @@
 
 #include <linux/array_size.h>
 #include <linux/bitfield.h>
+#include <linux/export.h>
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
 #include <linux/ktime.h>
 #include <linux/types.h>
@@ -20,6 +21,10 @@
 
 #define ACPM_DVFS_FREQ_REQ		0
 #define ACPM_DVFS_FREQ_GET		1
+#define ACPM_DVFS_DATA_INIT		5
+
+/* cmd[3] of ACPM_DVFS_DATA_INIT */
+#define ACPM_DVFS_SET_INIT_FREQ		3
 
 static void acpm_dvfs_init_set_rate_cmd(u32 cmd[4], unsigned int clk_id,
 					unsigned long rate)
@@ -42,6 +47,22 @@ int acpm_dvfs_set_rate(struct acpm_handle *handle,
 
 	return acpm_do_xfer(handle, &xfer);
 }
+
+int acpm_dvfs_init_rate(struct acpm_handle *handle, unsigned int acpm_chan_id,
+			unsigned int clk_id, unsigned long rate)
+{
+	struct acpm_xfer xfer = {0};
+	u32 cmd[4];
+
+	cmd[0] = FIELD_PREP(ACPM_DVFS_ID, clk_id);
+	cmd[1] = rate / HZ_PER_KHZ;
+	cmd[2] = FIELD_PREP(ACPM_DVFS_REQ_TYPE, ACPM_DVFS_DATA_INIT);
+	cmd[3] = ACPM_DVFS_SET_INIT_FREQ;
+	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, false);
+
+	return acpm_do_xfer(handle, &xfer);
+}
+EXPORT_SYMBOL_GPL(acpm_dvfs_init_rate);
 
 static void acpm_dvfs_init_get_rate_cmd(u32 cmd[4], unsigned int clk_id)
 {
