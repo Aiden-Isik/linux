@@ -13,6 +13,8 @@
  * Copyright (c) 2026 Aiden Isik <aidenisik+git@member.fsf.org>
  */
 
+#include <dt-bindings/input/input.h>
+
 / {
 	firmware {
 		acpm_ipc: power-management {
@@ -46,6 +48,11 @@
 					fuelgauge,capacity_min = <(-8)>;
 					fuelgauge,capacity_calculation_type = <31>;
 					fuelgauge,capacity_full = <240>;
+				};
+
+				power-key {
+					compatible = "samsung,s2mpw03-power-key";
+					linux,code = <KEY_POWER>;
 				};
 			};
 		};
