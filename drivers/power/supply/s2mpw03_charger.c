@@ -175,6 +175,7 @@ struct s2mpw03_charger {
 
 	/* state from the last poll */
 	bool valid;
+	bool read_failed;
 	u8 snap[S2MPW03C_SNAP_LEN];
 	bool input;
 	int status;
@@ -193,6 +194,16 @@ struct s2mpw03_charger {
 	bool topoff;
 };
 
+/* report a read error once, not on every poll */
+static int s2mpw03c_read_result(struct s2mpw03_charger *chg, int ret)
+{
+	if (ret && !chg->read_failed)
+		dev_err(chg->dev, "status read failed: %d\n", ret);
+	if (ret)
+		chg->read_failed = true;
+	return ret;
+}
+
 static int s2mpw03c_read_snap(struct s2mpw03_charger *chg, u8 *snap)
 {
 	int ret;
@@ -204,9 +215,7 @@ static int s2mpw03c_read_snap(struct s2mpw03_charger *chg, u8 *snap)
 				       S2MPW03C_SNAP_FIRST + S2MPW03C_BULK_MAX,
 				       snap + S2MPW03C_BULK_MAX,
 				       S2MPW03C_SNAP_LEN - S2MPW03C_BULK_MAX);
-	if (ret)
-		dev_err_ratelimited(chg->dev, "status read failed: %d\n", ret);
-	return ret;
+	return s2mpw03c_read_result(chg, ret);
 }
 
 static int s2mpw03c_snap_cv(const u8 *snap)
@@ -475,13 +484,15 @@ static bool s2mpw03c_update(struct s2mpw03_charger *chg)
 	old_type = chg->charge_type;
 
 	if (s2mpw03c_read_snap(chg, snap) ||
-	    regmap_read(chg->pmic, S2MPW03_PMIC_REG_STATUS1, &pmic_sts1)) {
+	    s2mpw03c_read_result(chg, regmap_read(chg->pmic, S2MPW03_PMIC_REG_STATUS1,
+						  &pmic_sts1))) {
 		/* is the input there? Assume so, charging unwatched is worse */
 		chg->valid = false;
 		if (manage)
 			s2mpw03c_supervise(chg, NULL);
 		return old_valid;
 	}
+	chg->read_failed = false;
 
 	input = (SNAP(snap, S2MPW03C_REG_STATUS1) & STATUS1_ACOK) &&
 		!(pmic_sts1 & S2MPW03_STATUS1_ACOKB);
@@ -596,6 +607,9 @@ static int s2mpw03c_get_property(struct power_supply *psy,
 	}
 }
 
+/* the gauge derives the battery status from ours */
+static char *s2mpw03c_supplied_to[] = { "battery" };
+
 static const struct power_supply_desc s2mpw03c_desc = {
 	.name			= "s2mpw03-charger",
 	.type			= POWER_SUPPLY_TYPE_USB,
@@ -668,6 +682,8 @@ static int s2mpw03c_probe(struct platform_device *pdev)
 
 	cfg.drv_data = chg;
 	cfg.fwnode = dev_fwnode(dev);
+	cfg.supplied_to = s2mpw03c_supplied_to;
+	cfg.num_supplicants = ARRAY_SIZE(s2mpw03c_supplied_to);
 	chg->psy = devm_power_supply_register(dev, &s2mpw03c_desc, &cfg);
 	if (IS_ERR(chg->psy))
 		return dev_err_probe(dev, PTR_ERR(chg->psy), "power supply register failed\n");
