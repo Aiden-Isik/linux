@@ -47,6 +47,9 @@
 
 #define IST207W_MT_MAX			2
 
+/* interrupts in a row without an event before the handler slows down */
+#define IST207W_IDLE_IRQS_MAX		50
+
 /* touch record flag bits */
 #define IST207W_FLAG_RELEASED		BIT(4)
 #define IST207W_FLAG_WHEEL_CW		BIT(6)
@@ -88,6 +91,7 @@ struct ist207w_ts {
 
 	struct mutex i2c_lock;
 	bool bezel_enabled;
+	unsigned int idle_irqs;
 
 	u16 release_ver;
 	u16 product_code;
@@ -321,9 +325,9 @@ static void ist207w_report_wheel(struct ist207w_ts *ts,
 	input_sync(ts->bezel);
 }
 
-static irqreturn_t ist207w_irq(int irq, void *handle)
+/* returns the number of touch records handled, 0 if there was nothing to do */
+static int ist207w_handle_events(struct ist207w_ts *ts)
 {
-	struct ist207w_ts *ts = handle;
 	struct device *dev = &ts->client->dev;
 	u8 count[2];
 	int n, i, error;
@@ -331,22 +335,22 @@ static irqreturn_t ist207w_irq(int irq, void *handle)
 	error = ist207w_read(ts, IST207W_EVENT_COUNT_ADDR, count, sizeof(count));
 	if (error) {
 		dev_err_ratelimited(dev, "failed to read event count: %d\n", error);
-		return IRQ_HANDLED;
+		return 0;
 	}
 
 	n = count[0];
 	if (n == 0)
-		return IRQ_HANDLED;
+		return 0;
 	if (n > IST207W_MT_MAX) {
 		dev_dbg(dev, "bogus event count %d (state %#04x)\n", n, count[1]);
-		return IRQ_HANDLED;
+		return 0;
 	}
 
 	error = ist207w_read(ts, IST207W_TOUCH_DATA_ADDR, ts->events,
 			     n * sizeof(ts->events[0]));
 	if (error) {
 		dev_err_ratelimited(dev, "failed to read events: %d\n", error);
-		return IRQ_HANDLED;
+		return 0;
 	}
 
 	for (i = 0; i < n; i++) {
@@ -388,6 +392,30 @@ static irqreturn_t ist207w_irq(int irq, void *handle)
 
 	input_mt_sync_frame(ts->input);
 	input_sync(ts->input);
+
+	return n;
+}
+
+static irqreturn_t ist207w_irq(int irq, void *handle)
+{
+	struct ist207w_ts *ts = handle;
+
+	if (ist207w_handle_events(ts) > 0) {
+		ts->idle_irqs = 0;
+		return IRQ_HANDLED;
+	}
+
+	/*
+	 * The interrupt is level triggered: a line that is stuck low (no
+	 * power, controller hung or in reset) would keep a CPU busy for ever.
+	 */
+	if (ts->idle_irqs < IST207W_IDLE_IRQS_MAX) {
+		if (++ts->idle_irqs == IST207W_IDLE_IRQS_MAX)
+			dev_warn(&ts->client->dev,
+				 "interrupt active without events, polling slowly\n");
+	} else {
+		msleep(100);
+	}
 
 	return IRQ_HANDLED;
 }
@@ -450,8 +478,11 @@ static int ist207w_init_input(struct ist207w_ts *ts)
 	ts->bezel->id.bustype = BUS_I2C;
 	input_set_capability(ts->bezel, EV_REL, REL_WHEEL);
 	input_set_capability(ts->bezel, EV_REL, REL_WHEEL_HI_RES);
-	/* absolute bezel position, 15 degree detents as on stock: 0..47 */
-	input_set_abs_params(ts->bezel, ABS_MISC, 0, 47, 0, 0);
+	/*
+	 * Absolute bezel position in half detents: the lucky7 panel has 30
+	 * detents of 12 degrees (stock: hideep,model_num = 5).
+	 */
+	input_set_abs_params(ts->bezel, ABS_MISC, 0, 59, 0, 0);
 
 	return input_register_device(ts->bezel);
 }
@@ -539,7 +570,7 @@ static int ist207w_probe(struct i2c_client *client)
 	mutex_init(&ts->i2c_lock);
 	i2c_set_clientdata(client, ts);
 
-	/* supplies are optional: the PMIC LDOs are on from the bootloader */
+	/* supplies are optional: without them the rails must be on already */
 	error = ist207w_get_supply(dev, "vdd", &ts->vdd);
 	if (error)
 		return dev_err_probe(dev, error, "vdd supply\n");
