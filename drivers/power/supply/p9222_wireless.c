@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * IDT P9222 Qi wireless power receiver - "is the watch on the pad" driver
- * with optional care for the receiver's watchdog, reduced from Samsung's
+ * that also kicks the receiver's watchdog, reduced from Samsung's
  * p9222_charger.c (Android 5.15 kernel of the Galaxy Watch FE, SM-R861).
  *
  * Copyright (C) 2015 Samsung Electronics
@@ -12,12 +12,15 @@
  * power-up starts with the defaults of its OTP firmware: watchdog on (flag
  * register 0), Vout 5.0 V, AP mode 0.
  *
- * By default the driver only reads. Output voltage and current are never
- * touched: no AP mode, Vout or FOD writes, no packets to the pad.
+ * Without a kick the pad stops the power about 150 s after placing and does
+ * not start again until the watch is lifted. The kick, bit 7 of the command
+ * register, is the only thing this driver ever writes. Output voltage and
+ * current, AP mode, flags, interrupts and the enable pin are left alone.
  *
- * watchdog=kick does what Samsung's driver does (enable the watchdog, set the
- * kick bit about every 10 s), watchdog=off what Samsung's bootloader does.
- * With "kick" a hanging system or a suspend ends the kicks.
+ * The kick is meant to be a protection: it stops, and with it the charging,
+ * when the system hangs or sleeps, when battery or charger cannot be read, at
+ * the limits for temperature and charge level and after a longest time. After
+ * a stop it stays off until the watch has left the pad.
  *
  *   wireless-charger@61 {
  *       compatible = "idt,p9222";
@@ -53,21 +56,18 @@
 #define P9222_CHIP_ID_L_REG		0x00	/* 0x00..0x07: id, rev, cust, OTP fw */
 #define P9222_STATUS_L_REG		0x34	/* vendor P9222_INT_STATUS_L_REG */
 #define P9222_STAT_VOUT			BIT(7)	/* Vout on */
-#define P9222_INT_L_REG			0x36	/* pending interrupts, 0x37 = high */
 #define P9222_ADC_VOUT_REG		0x3c	/* 16 bit LE, mV */
 #define P9222_ADC_VRECT_REG		0x40	/* 16 bit LE, mV */
 #define P9222_ADC_IOUT_REG		0x44	/* 16 bit LE, mA */
 #define P9222_COMMAND_REG		0x4e
-#define P9222_CMD_CLEAR_INT		BIT(5)
 #define P9222_CMD_SS_WATCHDOG		BIT(7)	/* kick */
-#define P9222_INT_CLEAR_L_REG		0x56	/* 0x57 = high */
-#define P9222_INT_CLEAR_H_REG		0x57
 #define P9222_TX_DATA_REG		0x58	/* 0x01 = TX id follows */
 #define P9222_TX_DATA_TX_ID		0x01
 #define P9222_WPC_FLAG_REG		0x80
 #define P9222_WATCHDOG_DIS		BIT(5)
 
-#define P9222_KICK_MS			10000	/* vendor: 10 s awake, 20 s asleep */
+#define P9222_KICK_TRIES		3
+#define P9222_CHIP_ID			0x9222
 #define P9222_VOUT_MIN_MV		1000	/* vendor VOUT_MIN_LEVEL */
 #define P9222_FAST_POLL_MS		500
 #define P9222_FAST_WINDOW_MS		6000	/* vendor: Vout settles ~1.5 s */
@@ -78,18 +78,24 @@ static unsigned int poll_ms = 5000;
 module_param(poll_ms, uint, 0644);
 MODULE_PARM_DESC(poll_ms, "Slow poll interval in ms (default 5000, min 500)");
 
-/* "none" (default): no write to the receiver at all */
-static char *watchdog = "none";
-module_param(watchdog, charp, 0444);
-MODULE_PARM_DESC(watchdog, "Receiver watchdog: none (read only, default), kick, off");
+/* vendor: with every run of its battery monitor, 10 s awake, 20 s asleep */
+static unsigned int kick_ms = 10000;
+module_param(kick_ms, uint, 0644);
+MODULE_PARM_DESC(kick_ms, "Interval of the watchdog kick in ms (default 10000, 0 = never write)");
 
-enum p9222_wd { P9222_WD_NONE, P9222_WD_KICK, P9222_WD_OFF };
+static unsigned int kick_max_min = 60;
+module_param(kick_max_min, uint, 0644);
+MODULE_PARM_DESC(kick_max_min, "Stop kicking after so many minutes on the pad (default 60)");
 
-static const char * const p9222_wd_names[] = {
-	[P9222_WD_NONE] = "none",
-	[P9222_WD_KICK] = "kick",
-	[P9222_WD_OFF] = "off",
-};
+static unsigned int kick_max_soc = 80;
+module_param(kick_max_soc, uint, 0644);
+MODULE_PARM_DESC(kick_max_soc, "Stop kicking at this charge level in % (default 80)");
+
+static int kick_temp_min = 150, kick_temp_max = 420;
+module_param(kick_temp_min, int, 0644);
+MODULE_PARM_DESC(kick_temp_min, "Stop kicking below this temperature in 0.1 C (default 150)");
+module_param(kick_temp_max, int, 0644);
+MODULE_PARM_DESC(kick_temp_max, "Stop kicking above this temperature in 0.1 C (default 420)");
 
 struct p9222_wpc {
 	struct device *dev;
@@ -101,8 +107,11 @@ struct p9222_wpc {
 	int int_irq;
 	bool det_wake;
 
-	enum p9222_wd wd;
+	bool id_ok;
+	bool kick_stopped;		/* until the watch leaves the pad */
+	unsigned long online_since;	/* jiffies */
 	unsigned long next_kick;	/* jiffies */
+	unsigned int kicks;
 
 	struct delayed_work work;
 	unsigned long fast_until;	/* jiffies */
@@ -154,56 +163,89 @@ static bool p9222_output_up(struct p9222_wpc *chip)
 	return false;
 }
 
-/*
- * Read and clear pending chip interrupts so INT goes high again, as the
- * vendor's p9222_wpc_irq_thread() does (it then sets CMD_CLEAR_INT and
- * polls for it to self-clear; we do not wait, the next poll repeats this).
- */
-static void p9222_ack_int(struct p9222_wpc *chip)
+static int p9222_supply_get(const char *name, enum power_supply_property psp,
+			    int *val)
 {
-	u8 src[2];
+	struct power_supply *psy = power_supply_get_by_name(name);
+	union power_supply_propval v = {};
 	int ret;
 
-	ret = regmap_bulk_read(chip->regmap, P9222_INT_L_REG, src, sizeof(src));
-	if (ret || !(src[0] | src[1]))
-		return;
+	if (!psy)
+		return -ENODEV;
+	ret = power_supply_get_property(psy, psp, &v);
+	power_supply_put(psy);
+	*val = v.intval;
+	return ret;
+}
 
-	dev_dbg(chip->dev, "interrupt source 0x%02x%02x\n", src[1], src[0]);
-
-	fsleep(5000);	/* vendor: msleep(5) */
-	regmap_write(chip->regmap, P9222_INT_CLEAR_L_REG, src[0]);
-	regmap_write(chip->regmap, P9222_INT_CLEAR_H_REG, src[1]);
-	regmap_write_bits(chip->regmap, P9222_COMMAND_REG,
-			  P9222_CMD_CLEAR_INT, P9222_CMD_CLEAR_INT);
+/* Reason to end the charging, or NULL */
+static const char *p9222_stop_reason(struct p9222_wpc *chip, int *val)
+{
+	*val = 0;
+	if (!chip->id_ok)
+		return "unknown chip";
+	if (time_after(jiffies, chip->online_since +
+		       READ_ONCE(kick_max_min) * 60UL * HZ))
+		return "longest time reached";
+	*val = p9222_supply_get("battery", POWER_SUPPLY_PROP_CAPACITY, val) ?: *val;
+	if (*val < 0)
+		return "charge level not readable";
+	if (*val >= READ_ONCE(kick_max_soc))
+		return "charge level reached";
+	if (p9222_supply_get("battery", POWER_SUPPLY_PROP_TEMP_AMBIENT, val))
+		return "temperature not readable";
+	if (*val < READ_ONCE(kick_temp_min) || *val > READ_ONCE(kick_temp_max))
+		return "temperature out of range";
+	return NULL;
 }
 
 /*
- * The receiver loses its registers with the field, so this runs on every
- * power-up and the bit is checked again with every kick.
+ * Kick the watchdog. The register takes commands only: the receiver clears a
+ * bit when it has carried the command out, and other bits end the power
+ * transfer or toggle the output. So bit 7 is written alone, without the
+ * vendor's read-modify-write, which could repeat a pending command.
  */
-static void p9222_care(struct p9222_wpc *chip, bool first)
+static void p9222_kick_watchdog(struct p9222_wpc *chip)
 {
-	unsigned int want = chip->wd == P9222_WD_OFF ? P9222_WATCHDOG_DIS : 0;
-	int ret;
+	unsigned int ms = READ_ONCE(kick_ms), after = 0;
+	const char *why;
+	int i, ret, val;
 
-	if (chip->wd == P9222_WD_NONE ||
-	    (!first && time_before(jiffies, chip->next_kick)))
+	if (!ms || chip->kick_stopped || time_before(jiffies, chip->next_kick))
 		return;
 
-	/* writes only if the bit differs */
-	ret = regmap_update_bits(chip->regmap, P9222_WPC_FLAG_REG,
-				 P9222_WATCHDOG_DIS, want);
-	if (!ret && chip->wd == P9222_WD_KICK)
-		ret = regmap_write_bits(chip->regmap, P9222_COMMAND_REG,
-					P9222_CMD_SS_WATCHDOG,
-					P9222_CMD_SS_WATCHDOG);
-	if (ret) {
-		dev_dbg_ratelimited(chip->dev, "watchdog: %d\n", ret);
-		return;		/* again with the next poll */
+	/* no input at the charger yet, or no charger driver: nothing to keep */
+	if (p9222_supply_get("s2mpw03-charger", POWER_SUPPLY_PROP_ONLINE, &val) ||
+	    !val)
+		return;
+
+	why = p9222_stop_reason(chip, &val);
+	if (why) {
+		chip->kick_stopped = true;
+		dev_warn(chip->dev, "watchdog kick stopped after %u: %s (%d)\n",
+			 chip->kicks, why, val);
+		return;
 	}
 
+	for (i = 1; i <= P9222_KICK_TRIES; i++) {
+		ret = regmap_write(chip->regmap, P9222_COMMAND_REG,
+				   P9222_CMD_SS_WATCHDOG);
+		if (!ret)
+			break;
+		dev_warn(chip->dev, "watchdog kick failed, try %d: %d\n", i, ret);
+		msleep(100);
+	}
+	if (ret)
+		return;		/* again with the next poll */
+
 	/* a little early, so that the poll at 10 s does not just miss it */
-	chip->next_kick = jiffies + msecs_to_jiffies(P9222_KICK_MS - 500);
+	chip->next_kick = jiffies + msecs_to_jiffies(ms - ms / 20);
+	if (chip->kicks++ < 3) {
+		msleep(250);
+		ret = regmap_read(chip->regmap, P9222_COMMAND_REG, &after);
+		dev_info(chip->dev, "watchdog kick %u, command register after 250 ms: 0x%02x (%d)\n",
+			 chip->kicks, after, ret);
+	}
 }
 
 static void p9222_went_online(struct p9222_wpc *chip)
@@ -217,18 +259,22 @@ static void p9222_went_online(struct p9222_wpc *chip)
 			 "chip id 0x%04x rev 0x%02x customer 0x%02x OTP fw %04x.%04x\n",
 			 get_unaligned_le16(&id[0]), id[2], id[3],
 			 get_unaligned_le16(&id[4]), get_unaligned_le16(&id[6]));
+		chip->id_ok = get_unaligned_le16(&id[0]) == P9222_CHIP_ID;
 		chip->id_logged = true;
 	}
 
-	p9222_care(chip, true);
+	chip->online_since = jiffies;
+	chip->next_kick = jiffies;
+	chip->kick_stopped = false;
+	chip->kicks = 0;
 
 	p9222_read_u16(chip, P9222_ADC_VOUT_REG, &vout);
 	p9222_read_u16(chip, P9222_ADC_VRECT_REG, &vrect);
 	regmap_read(chip->regmap, P9222_WPC_FLAG_REG, &flag);
 	regmap_bulk_read(chip->regmap, P9222_TX_DATA_REG, tx, sizeof(tx));
-	dev_info(chip->dev, "on wireless charger (Vout %u mV, Vrect %u mV, TX id 0x%02x, watchdog %s, care: %s)\n",
+	dev_info(chip->dev, "on wireless charger (Vout %u mV, Vrect %u mV, TX id 0x%02x, watchdog %s)\n",
 		 vout, vrect, tx[0] == P9222_TX_DATA_TX_ID ? tx[1] : 0,
-		 flag & P9222_WATCHDOG_DIS ? "off" : "on", p9222_wd_names[chip->wd]);
+		 flag & P9222_WATCHDOG_DIS ? "off" : "on");
 }
 
 /* Debug aid only: warn once if det-gpios persistently disagrees. */
@@ -271,16 +317,15 @@ static void p9222_work(struct work_struct *work)
 			p9222_went_online(chip);
 			WRITE_ONCE(chip->online, true);
 			changed = true;
-		} else {
-			p9222_care(chip, false);
 		}
-		if (chip->int_irq > 0 && chip->wd != P9222_WD_NONE)
-			p9222_ack_int(chip);
+		p9222_kick_watchdog(chip);
 	} else if (chip->online && ++chip->misses >= P9222_OFF_MISSES) {
 		chip->misses = 0;
 		WRITE_ONCE(chip->online, false);
 		changed = true;
-		dev_info(chip->dev, "left wireless charger\n");
+		dev_info(chip->dev, "left wireless charger after %u s, %u kicks\n",
+			 jiffies_to_msecs(jiffies - chip->online_since) / 1000,
+			 chip->kicks);
 	}
 
 	if (changed)
@@ -409,11 +454,6 @@ static int p9222_probe(struct i2c_client *client)
 	if (!chip)
 		return -ENOMEM;
 
-	ret = match_string(p9222_wd_names, ARRAY_SIZE(p9222_wd_names), watchdog);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "watchdog=%s is unknown\n", watchdog);
-	chip->wd = ret;
-
 	chip->dev = dev;
 	i2c_set_clientdata(client, chip);
 
@@ -422,21 +462,12 @@ static int p9222_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(chip->regmap),
 				     "failed to init regmap\n");
 
-	/*
-	 * WPC_EN, high = receiver off. The bootloader leaves it driven low and
-	 * that is the only level used here: it is taken as it is, and only a
-	 * pin that is not a low output is set, as the vendor's probe does.
-	 */
+	/* WPC_EN, high = receiver off. The bootloader leaves it driven low. */
 	chip->en_gpio = p9222_get_gpio(dev, "enable", GPIOD_ASIS);
 	if (IS_ERR(chip->en_gpio))
 		return PTR_ERR(chip->en_gpio);
-	if (chip->en_gpio && (gpiod_get_direction(chip->en_gpio) ||
-			      gpiod_get_raw_value_cansleep(chip->en_gpio))) {
-		dev_warn(dev, "enable-gpios was not driven low\n");
-		if (chip->wd != P9222_WD_NONE &&
-		    gpiod_direction_output_raw(chip->en_gpio, 0))
-			dev_warn(dev, "cannot drive enable-gpios low\n");
-	}
+	if (chip->en_gpio && gpiod_get_raw_value_cansleep(chip->en_gpio))
+		dev_warn(dev, "enable-gpios is high, the receiver is off\n");
 
 	chip->det_gpio = p9222_get_gpio(dev, "det", GPIOD_IN);
 	if (IS_ERR(chip->det_gpio))
@@ -475,8 +506,8 @@ static int p9222_probe(struct i2c_client *client)
 
 	if (client->irq > 0) {
 		/*
-		 * Forced falling edge (vendor): the handler defers the I2C
-		 * ack to the work, a level trigger would storm meanwhile.
+		 * Forced falling edge: the interrupt is not acknowledged and
+		 * the line stays low, so it comes once per power-up.
 		 */
 		ret = devm_request_any_context_irq(dev, client->irq, p9222_irq,
 						   IRQF_TRIGGER_FALLING,
@@ -494,10 +525,10 @@ static int p9222_probe(struct i2c_client *client)
 			dev_warn(dev, "cannot enable wakeup: %d\n", ret);
 	}
 
-	dev_info(dev, "det %s (irq %d), int irq %d, enable %s, poll %u ms, watchdog %s\n",
+	dev_info(dev, "det %s (irq %d), int irq %d, enable %s, poll %u ms, kick every %u ms\n",
 		 chip->det_gpio ? "gpio" : "none", chip->det_irq,
 		 chip->int_irq, chip->en_gpio ? "gpio" : "none", poll_ms,
-		 p9222_wd_names[chip->wd]);
+		 kick_ms);
 
 	p9222_kick(chip);
 	return 0;

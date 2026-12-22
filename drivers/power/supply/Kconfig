@@ -650,8 +650,8 @@ config WIRELESS_P9222
 	help
 	  Minimal driver for the IDT/Renesas P9222 Qi wireless power
 	  receiver found in Samsung watches. Reports whether the watch
-	  sits on a wireless charger. With the module parameter "watchdog"
-	  it also kicks or disables the watchdog of the receiver.
+	  sits on a wireless charger and kicks the watchdog of the receiver,
+	  without which the pad stops after about 150 s.
 
 config CHARGER_MAX77693
 	tristate "Maxim MAX77693 battery charger driver"
