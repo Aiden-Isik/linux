@@ -368,7 +368,7 @@ static int acpm_dequeue_by_polling(struct acpm_chan *achan,
 				   const struct acpm_xfer *xfer)
 {
 	struct device *dev = achan->acpm->dev;
-	bool native_match;
+	bool native_match, expired;
 	ktime_t timeout;
 	u32 seqnum;
 	int ret;
@@ -377,6 +377,12 @@ static int acpm_dequeue_by_polling(struct acpm_chan *achan,
 
 	timeout = ktime_add_us(ktime_get(), ACPM_POLL_TIMEOUT_US);
 	do {
+		/*
+		 * Take the time before the look: this thread may have to wait
+		 * long for the CPU, while the response has arrived.
+		 */
+		expired = ktime_after(ktime_get(), timeout);
+
 		ret = acpm_get_rx(achan, xfer, &native_match);
 		if (ret)
 			break;
@@ -398,8 +404,9 @@ static int acpm_dequeue_by_polling(struct acpm_chan *achan,
 		}
 
 		/* Determined experimentally. */
-		udelay(20);
-	} while (ktime_before(ktime_get(), timeout));
+		if (!expired)
+			udelay(20);
+	} while (!expired);
 
 	/* Another thread may have drained the queue since the last look. */
 	if (acpm_give_up(achan, seqnum)) {
