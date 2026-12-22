@@ -22,11 +22,13 @@
  * Nothing else is written. Output voltage and current, AP mode, flags,
  * interrupts and the enable pin are left alone.
  *
- * Both writes stop when battery or charger cannot be read, at the limits for
- * temperature and charge level and after a longest time, until the watch has
- * left the pad. It is not known whether that also ends the charging once the
- * id has been sent, so do not take these limits for a protection of the
- * battery: that is the job of the charger driver.
+ * It is not known whether the charging still ends without kicks once the id
+ * has been sent, so protecting the battery is the job of the charger driver.
+ * Before every write it has to be there: input online, charge_behaviour "auto"
+ * (it has a value only while the driver supervises and can switch the charging
+ * off) and a battery temperature. Both writes also stop at the limits for
+ * temperature and charge level and after a longest time, then until the watch
+ * has left the pad.
  *
  *   wireless-charger@61 {
  *       compatible = "idt,p9222";
@@ -78,6 +80,7 @@
 #define P9222_WPC_FLAG_REG		0x80
 #define P9222_WATCHDOG_DIS		BIT(5)
 
+#define P9222_CHARGER			"s2mpw03-charger"
 #define P9222_KICK_TRIES		3
 #define P9222_CHIP_ID			0x9222
 #define P9222_VOUT_MIN_MV		1000	/* vendor VOUT_MIN_LEVEL */
@@ -130,6 +133,7 @@ struct p9222_wpc {
 
 	bool id_ok;
 	bool kick_stopped;		/* until the watch leaves the pad */
+	bool unsupervised;		/* no writes, logged */
 	unsigned long online_since;	/* jiffies */
 	unsigned long next_kick;	/* jiffies */
 	unsigned int kicks;
@@ -202,6 +206,32 @@ static int p9222_supply_get(const char *name, enum power_supply_property psp,
 	return ret;
 }
 
+/*
+ * Does the charger driver look after the battery? Asked before every write and
+ * not latched: it may come later than we do, or miss a single temperature.
+ */
+static bool p9222_supervised(struct p9222_wpc *chip)
+{
+	int behaviour, temp, ret;
+
+	ret = p9222_supply_get(P9222_CHARGER, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+			       &behaviour);
+	if (!ret && behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO)
+		ret = -EPERM;
+	if (!ret)
+		ret = p9222_supply_get(P9222_CHARGER, POWER_SUPPLY_PROP_TEMP, &temp);
+
+	if (!!ret != chip->unsupervised) {
+		chip->unsupervised = ret;
+		if (ret)
+			dev_warn(chip->dev, "charger does not supervise the battery (%d), no writes\n",
+				 ret);
+		else
+			dev_info(chip->dev, "charger supervises the battery\n");
+	}
+	return !ret;
+}
+
 /* Reason to end the charging, or NULL */
 static const char *p9222_stop_reason(struct p9222_wpc *chip, int *val)
 {
@@ -216,7 +246,8 @@ static const char *p9222_stop_reason(struct p9222_wpc *chip, int *val)
 		return "charge level not readable";
 	if (*val >= READ_ONCE(kick_max_soc))
 		return "charge level reached";
-	if (p9222_supply_get("battery", POWER_SUPPLY_PROP_TEMP_AMBIENT, val))
+	/* readable, or p9222_supervised() had said no */
+	if (p9222_supply_get(P9222_CHARGER, POWER_SUPPLY_PROP_TEMP, val))
 		return "temperature not readable";
 	if (*val < READ_ONCE(kick_temp_min) || *val > READ_ONCE(kick_temp_max))
 		return "temperature out of range";
@@ -254,8 +285,11 @@ static bool p9222_may_write(struct p9222_wpc *chip)
 		return false;
 
 	/* no input at the charger yet, or no charger driver: nothing to keep */
-	if (p9222_supply_get("s2mpw03-charger", POWER_SUPPLY_PROP_ONLINE, &val) ||
+	if (p9222_supply_get(P9222_CHARGER, POWER_SUPPLY_PROP_ONLINE, &val) ||
 	    !val)
+		return false;
+
+	if (!p9222_supervised(chip))
 		return false;
 
 	why = p9222_stop_reason(chip, &val);
@@ -360,6 +394,7 @@ static void p9222_went_online(struct p9222_wpc *chip)
 	chip->online_since = jiffies;
 	chip->next_kick = jiffies;
 	chip->kick_stopped = false;
+	chip->unsupervised = false;
 	chip->kicks = 0;
 	chip->rx_ids = 0;
 	chip->next_rx_id = jiffies;
@@ -516,7 +551,7 @@ static const struct power_supply_desc p9222_psy_desc = {
 };
 
 static char *p9222_supplied_to[] = {
-	"s2mpw03-charger",
+	P9222_CHARGER,
 	"battery",
 };
 
