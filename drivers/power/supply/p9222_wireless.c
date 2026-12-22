@@ -1,48 +1,34 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * IDT P9222 Qi wireless power receiver - minimal "is the watch on the pad"
- * driver, reduced from Samsung's p9222_charger.c (Android 5.15 kernel of
- * the Galaxy Watch FE, SM-R861).
+ * IDT P9222 Qi wireless power receiver - "is the watch on the pad" driver
+ * with optional care for the receiver's watchdog, reduced from Samsung's
+ * p9222_charger.c (Android 5.15 kernel of the Galaxy Watch FE, SM-R861).
  *
  * Copyright (C) 2015 Samsung Electronics
  * Yeongmi Ha <yeongmi86.ha@samsung.com>
  *
  * The P9222 is powered from the receive coil only: off the pad it does not
- * answer on I2C at all, so failing transfers are the normal case and are
- * only logged with ratelimited dev_dbg.
+ * answer on I2C at all, so failing transfers are the normal case. Every
+ * power-up starts with the defaults of its OTP firmware: watchdog on (flag
+ * register 0), Vout 5.0 V, AP mode 0.
  *
- * The receiver is left in the state its OTP firmware boots into (default
- * Vout, IDT AP mode). Nothing touches the output voltage/current: no
- * AP-mode/Vout writes, no FOD tables, no TX-ID/authentication packets, no
- * power hold mode, no firmware update.
+ * By default the driver only reads. Output voltage and current are never
+ * touched: no AP mode, Vout or FOD writes, no packets to the pad.
  *
- * Device tree binding (no schema yet, values from the vendor driver):
+ * watchdog=kick does what Samsung's driver does (enable the watchdog, set the
+ * kick bit about every 10 s), watchdog=off what Samsung's bootloader does.
+ * With "kick" a hanging system or a suspend ends the kicks.
  *
  *   wireless-charger@61 {
- *       compatible = "idt,p9222";               (vendor DT: "p9222,i2c")
- *       reg = <0x61>;                           GUESS, TODO live-dt
- *
- *       optional, vendor "p9222,wpc_det", LOW = watch on a pad:
- *       det-gpios = <&gpaX N GPIO_ACTIVE_LOW>;
- *
- *       optional, vendor "p9222,wpc_int", open drain, active low; the
- *       trigger type is ignored, the driver always uses falling edge:
- *       interrupts-extended = <&gpaY M IRQ_TYPE_EDGE_FALLING>;
- *
- *       optional, vendor "p9222,wpc_en" (EN pin, HIGH = receiver off).
- *       The driver always drives it physically LOW at probe, whatever
- *       the flag, exactly like the vendor; GPIO_ACTIVE_LOW is the
- *       correct description:
- *       enable-gpios = <&gpZ K GPIO_ACTIVE_LOW>;
- *
- *       pinctrl-names = "default"; pinctrl-0 = <...>;   as in vendor DT
+ *       compatible = "idt,p9222";
+ *       reg = <0x61>;
+ *       det-gpios = <&gpa0 3 GPIO_ACTIVE_LOW>;          low = field present
+ *       interrupts-extended = <&gpa0 7 IRQ_TYPE_EDGE_FALLING>;
+ *       enable-gpios = <&gpg5 0 GPIO_ACTIVE_LOW>;       high = receiver off
  *   };
  *
- * ONLINE is "the chip answers on I2C and reports its output up" (status
- * bit or Vout ADC > 1 V). det-gpios and the interrupt are only used as
- * triggers for an immediate re-check followed by fast polling, so a wrong
- * GPIO/IRQ guess cannot report a wrong state; it only makes detection
- * slower (poll_ms, default 5 s).
+ * ONLINE is "the chip answers on I2C and reports its output up" (status bit
+ * or Vout ADC > 1 V). det-gpios and the interrupt only trigger a check.
  */
 
 #include <linux/bits.h>
@@ -66,18 +52,22 @@
 /* Registers: 16-bit address (big endian on the wire), 8-bit data. */
 #define P9222_CHIP_ID_L_REG		0x00	/* 0x00..0x07: id, rev, cust, OTP fw */
 #define P9222_STATUS_L_REG		0x34	/* vendor P9222_INT_STATUS_L_REG */
-#define P9222_STAT_VOUT			BIT(7)	/* GUESS: Vout on, vendor STAT_VOUT */
+#define P9222_STAT_VOUT			BIT(7)	/* Vout on */
 #define P9222_INT_L_REG			0x36	/* pending interrupts, 0x37 = high */
 #define P9222_ADC_VOUT_REG		0x3c	/* 16 bit LE, mV */
 #define P9222_ADC_VRECT_REG		0x40	/* 16 bit LE, mV */
 #define P9222_ADC_IOUT_REG		0x44	/* 16 bit LE, mA */
 #define P9222_COMMAND_REG		0x4e
 #define P9222_CMD_CLEAR_INT		BIT(5)
+#define P9222_CMD_SS_WATCHDOG		BIT(7)	/* kick */
 #define P9222_INT_CLEAR_L_REG		0x56	/* 0x57 = high */
 #define P9222_INT_CLEAR_H_REG		0x57
+#define P9222_TX_DATA_REG		0x58	/* 0x01 = TX id follows */
+#define P9222_TX_DATA_TX_ID		0x01
 #define P9222_WPC_FLAG_REG		0x80
 #define P9222_WATCHDOG_DIS		BIT(5)
 
+#define P9222_KICK_MS			10000	/* vendor: 10 s awake, 20 s asleep */
 #define P9222_VOUT_MIN_MV		1000	/* vendor VOUT_MIN_LEVEL */
 #define P9222_FAST_POLL_MS		500
 #define P9222_FAST_WINDOW_MS		6000	/* vendor: Vout settles ~1.5 s */
@@ -88,17 +78,18 @@ static unsigned int poll_ms = 5000;
 module_param(poll_ms, uint, 0644);
 MODULE_PARM_DESC(poll_ms, "Slow poll interval in ms (default 5000, min 500)");
 
-/*
- * Samsung's RX firmware has a watchdog the AP must kick (sec_battery's
- * monitor work) or the pad stops charging. The vendor enables it while
- * charging and disables it in power hold mode. We have nobody to kick it
- * (and nothing runs while suspended), so by default set its disable bit
- * on every online transition. GUESS: whether it defaults to on is unknown.
- */
-static bool disable_watchdog = true;
-module_param(disable_watchdog, bool, 0644);
-MODULE_PARM_DESC(disable_watchdog,
-		 "Disable the receiver's AP watchdog when coming online (default Y)");
+/* "none" (default): no write to the receiver at all */
+static char *watchdog = "none";
+module_param(watchdog, charp, 0444);
+MODULE_PARM_DESC(watchdog, "Receiver watchdog: none (read only, default), kick, off");
+
+enum p9222_wd { P9222_WD_NONE, P9222_WD_KICK, P9222_WD_OFF };
+
+static const char * const p9222_wd_names[] = {
+	[P9222_WD_NONE] = "none",
+	[P9222_WD_KICK] = "kick",
+	[P9222_WD_OFF] = "off",
+};
 
 struct p9222_wpc {
 	struct device *dev;
@@ -109,6 +100,9 @@ struct p9222_wpc {
 	int det_irq;
 	int int_irq;
 	bool det_wake;
+
+	enum p9222_wd wd;
+	unsigned long next_kick;	/* jiffies */
 
 	struct delayed_work work;
 	unsigned long fast_until;	/* jiffies */
@@ -150,7 +144,7 @@ static bool p9222_output_up(struct p9222_wpc *chip)
 	if (stat & P9222_STAT_VOUT)
 		return true;
 
-	/* GUESS: in case the status bit means something else, ask the ADC */
+	/* the status bit may lag behind the output */
 	if (!p9222_read_u16(chip, P9222_ADC_VOUT_REG, &vout) &&
 	    vout > P9222_VOUT_MIN_MV)
 		return true;
@@ -183,11 +177,39 @@ static void p9222_ack_int(struct p9222_wpc *chip)
 			  P9222_CMD_CLEAR_INT, P9222_CMD_CLEAR_INT);
 }
 
+/*
+ * The receiver loses its registers with the field, so this runs on every
+ * power-up and the bit is checked again with every kick.
+ */
+static void p9222_care(struct p9222_wpc *chip, bool first)
+{
+	unsigned int want = chip->wd == P9222_WD_OFF ? P9222_WATCHDOG_DIS : 0;
+	int ret;
+
+	if (chip->wd == P9222_WD_NONE ||
+	    (!first && time_before(jiffies, chip->next_kick)))
+		return;
+
+	/* writes only if the bit differs */
+	ret = regmap_update_bits(chip->regmap, P9222_WPC_FLAG_REG,
+				 P9222_WATCHDOG_DIS, want);
+	if (!ret && chip->wd == P9222_WD_KICK)
+		ret = regmap_write_bits(chip->regmap, P9222_COMMAND_REG,
+					P9222_CMD_SS_WATCHDOG,
+					P9222_CMD_SS_WATCHDOG);
+	if (ret) {
+		dev_dbg_ratelimited(chip->dev, "watchdog: %d\n", ret);
+		return;		/* again with the next poll */
+	}
+
+	/* a little early, so that the poll at 10 s does not just miss it */
+	chip->next_kick = jiffies + msecs_to_jiffies(P9222_KICK_MS - 500);
+}
+
 static void p9222_went_online(struct p9222_wpc *chip)
 {
-	unsigned int vout = 0, vrect = 0;
-	u8 id[8];
-	int ret;
+	unsigned int vout = 0, vrect = 0, flag = 0;
+	u8 id[8], tx[2] = {};
 
 	if (!chip->id_logged &&
 	    !regmap_bulk_read(chip->regmap, P9222_CHIP_ID_L_REG, id, sizeof(id))) {
@@ -198,17 +220,15 @@ static void p9222_went_online(struct p9222_wpc *chip)
 		chip->id_logged = true;
 	}
 
-	if (disable_watchdog) {
-		ret = regmap_update_bits(chip->regmap, P9222_WPC_FLAG_REG,
-					 P9222_WATCHDOG_DIS, P9222_WATCHDOG_DIS);
-		if (ret)
-			dev_dbg(chip->dev, "watchdog disable failed: %d\n", ret);
-	}
+	p9222_care(chip, true);
 
 	p9222_read_u16(chip, P9222_ADC_VOUT_REG, &vout);
 	p9222_read_u16(chip, P9222_ADC_VRECT_REG, &vrect);
-	dev_info(chip->dev, "on wireless charger (Vout %u mV, Vrect %u mV)\n",
-		 vout, vrect);
+	regmap_read(chip->regmap, P9222_WPC_FLAG_REG, &flag);
+	regmap_bulk_read(chip->regmap, P9222_TX_DATA_REG, tx, sizeof(tx));
+	dev_info(chip->dev, "on wireless charger (Vout %u mV, Vrect %u mV, TX id 0x%02x, watchdog %s, care: %s)\n",
+		 vout, vrect, tx[0] == P9222_TX_DATA_TX_ID ? tx[1] : 0,
+		 flag & P9222_WATCHDOG_DIS ? "off" : "on", p9222_wd_names[chip->wd]);
 }
 
 /* Debug aid only: warn once if det-gpios persistently disagrees. */
@@ -251,8 +271,10 @@ static void p9222_work(struct work_struct *work)
 			p9222_went_online(chip);
 			WRITE_ONCE(chip->online, true);
 			changed = true;
+		} else {
+			p9222_care(chip, false);
 		}
-		if (chip->int_irq > 0)
+		if (chip->int_irq > 0 && chip->wd != P9222_WD_NONE)
 			p9222_ack_int(chip);
 	} else if (chip->online && ++chip->misses >= P9222_OFF_MISSES) {
 		chip->misses = 0;
@@ -387,6 +409,11 @@ static int p9222_probe(struct i2c_client *client)
 	if (!chip)
 		return -ENOMEM;
 
+	ret = match_string(p9222_wd_names, ARRAY_SIZE(p9222_wd_names), watchdog);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "watchdog=%s is unknown\n", watchdog);
+	chip->wd = ret;
+
 	chip->dev = dev;
 	i2c_set_clientdata(client, chip);
 
@@ -396,17 +423,19 @@ static int p9222_probe(struct i2c_client *client)
 				     "failed to init regmap\n");
 
 	/*
-	 * WPC_EN: the vendor drives it low at probe and only raises it to
-	 * reset the receiver (PHM exit, shutdown). Use the raw level so a
-	 * wrong active-high/low flag in DT cannot switch the receiver off.
+	 * WPC_EN, high = receiver off. The bootloader leaves it driven low and
+	 * that is the only level used here: it is taken as it is, and only a
+	 * pin that is not a low output is set, as the vendor's probe does.
 	 */
 	chip->en_gpio = p9222_get_gpio(dev, "enable", GPIOD_ASIS);
 	if (IS_ERR(chip->en_gpio))
 		return PTR_ERR(chip->en_gpio);
-	if (chip->en_gpio) {
-		ret = gpiod_direction_output_raw(chip->en_gpio, 0);
-		if (ret)
-			dev_warn(dev, "cannot drive enable-gpios low: %d\n", ret);
+	if (chip->en_gpio && (gpiod_get_direction(chip->en_gpio) ||
+			      gpiod_get_raw_value_cansleep(chip->en_gpio))) {
+		dev_warn(dev, "enable-gpios was not driven low\n");
+		if (chip->wd != P9222_WD_NONE &&
+		    gpiod_direction_output_raw(chip->en_gpio, 0))
+			dev_warn(dev, "cannot drive enable-gpios low\n");
 	}
 
 	chip->det_gpio = p9222_get_gpio(dev, "det", GPIOD_IN);
@@ -465,9 +494,10 @@ static int p9222_probe(struct i2c_client *client)
 			dev_warn(dev, "cannot enable wakeup: %d\n", ret);
 	}
 
-	dev_info(dev, "det %s (irq %d), int irq %d, enable %s, poll %u ms\n",
+	dev_info(dev, "det %s (irq %d), int irq %d, enable %s, poll %u ms, watchdog %s\n",
 		 chip->det_gpio ? "gpio" : "none", chip->det_irq,
-		 chip->int_irq, chip->en_gpio ? "gpio" : "none", poll_ms);
+		 chip->int_irq, chip->en_gpio ? "gpio" : "none", poll_ms,
+		 p9222_wd_names[chip->wd]);
 
 	p9222_kick(chip);
 	return 0;
