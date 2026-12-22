@@ -1436,7 +1436,9 @@ config MFD_S2MPW03
 	  access; enable the charger and fuel gauge drivers for the functions.
 
 	  The module refuses all register writes unless it is loaded with
-	  read_only=0, and has to be loaded by hand.
+	  read_only=0, and has to be loaded by hand. Its other parameters
+	  allow single writes that the charger, the fuel gauge or the
+	  vibration motor need.
 
 config MFD_SEC_ACPM
 	tristate "Samsung Electronics S2MPG1x PMICs"
